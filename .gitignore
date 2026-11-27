@@ -1,0 +1,28 @@
+# æ„å»ºå·¥å…·é“¾ï¼ˆæœ¬æœº JDK / Android SDK / Gradleï¼Œçº¦ 2.6 GBï¼Œä¸å…¥åº“ï¼‰
+tools/
+
+# æ„å»ºäº§ç‰©
+dist/
+backup/
+build/
+app/build/
+
+# Gradle / IDE
+.gradle/
+.kotlin/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ç³»ç»Ÿæ–‡ä»¶
+Thumbs.db
+.DS_Store
+*.log
+
+# Éè¼Æ¹ı³Ì¸åµÄÎ»Í¼£¨Ö»±£Áô docs/screenshots Àï¾«Ñ¡µÄ¼¸ÕÅ£¬½Å±¾±£Áô£©
+preview/*.png
+preview/*.jpg
+

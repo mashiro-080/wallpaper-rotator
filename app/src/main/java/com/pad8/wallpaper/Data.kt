@@ -1,0 +1,329 @@
+package com.pad8.wallpaper
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/** 一张壁纸：只记录文件名，真实文件放在私有目录里，避免相册原图被移动/删除后失效。groupId 为空表示未分组。 */
+data class WallpaperItem(
+    val id: String,
+    val fileName: String,
+    val addedAt: Long,
+    val groupId: String = ""
+)
+
+/** 用户自建的壁纸分组 */
+data class WallpaperGroup(
+    val id: String,
+    val name: String,
+    val createdAt: Long
+)
+
+/** 壁纸库：图片副本放 filesDir/wallpapers，索引 wallpapers.json，分组 groups.json */
+class WallpaperRepo private constructor(private val ctx: Context) {
+
+    private val dir: File
+        get() = File(ctx.filesDir, "wallpapers").also { if (!it.exists()) it.mkdirs() }
+
+    private val indexFile: File
+        get() = File(ctx.filesDir, "wallpapers.json")
+
+    private val groupsFile: File
+        get() = File(ctx.filesDir, "groups.json")
+
+    fun fileOf(item: WallpaperItem): File = File(dir, item.fileName)
+
+    // ---------- 壁纸 ----------
+
+    @Synchronized
+    fun load(): List<WallpaperItem> {
+        if (!indexFile.exists()) return emptyList()
+        val text = try {
+            indexFile.readText()
+        } catch (t: Throwable) {
+            return emptyList()
+        }
+        return try {
+            val arr = JSONArray(text)
+            val out = ArrayList<WallpaperItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val item = WallpaperItem(
+                    id = o.getString("id"),
+                    fileName = o.getString("file"),
+                    addedAt = o.optLong("addedAt"),
+                    groupId = o.optString("group", "")
+                )
+                if (fileOf(item).exists()) out.add(item)
+            }
+            out
+        } catch (t: Throwable) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun save(items: List<WallpaperItem>) {
+        val arr = JSONArray()
+        items.forEach { item ->
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("file", item.fileName)
+                    .put("addedAt", item.addedAt)
+                    .put("group", item.groupId)
+            )
+        }
+        try {
+            indexFile.writeText(arr.toString())
+        } catch (t: Throwable) {
+            // 忽略：下次写入会重试
+        }
+    }
+
+    /** 把相册选中的图片复制进私有目录，并归入指定分组（空字符串 = 未分组） */
+    @Synchronized
+    fun addFromUri(uri: Uri, groupId: String = ""): WallpaperItem? {
+        val id = UUID.randomUUID().toString().replace("-", "").take(12)
+        val fileName = "$id.jpg"
+        val target = File(dir, fileName)
+        return try {
+            val input = ctx.contentResolver.openInputStream(uri) ?: return null
+            input.use { src ->
+                target.outputStream().use { dst -> src.copyTo(dst, 256 * 1024) }
+            }
+            if (target.length() <= 0L) {
+                target.delete()
+                return null
+            }
+            val item = WallpaperItem(id, fileName, System.currentTimeMillis(), groupId)
+            save(load() + item)
+            item
+        } catch (t: Throwable) {
+            target.delete()
+            null
+        }
+    }
+
+    @Synchronized
+    fun remove(item: WallpaperItem) {
+        fileOf(item).delete()
+        save(load().filterNot { it.id == item.id })
+    }
+
+    @Synchronized
+    fun moveToGroup(itemId: String, groupId: String) {
+        val items = load().map { if (it.id == itemId) it.copy(groupId = groupId) else it }
+        save(items)
+    }
+
+    // ---------- 分组 ----------
+
+    @Synchronized
+    fun loadGroups(): List<WallpaperGroup> {
+        if (!groupsFile.exists()) return emptyList()
+        return try {
+            val arr = JSONArray(groupsFile.readText())
+            val out = ArrayList<WallpaperGroup>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    WallpaperGroup(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        createdAt = o.optLong("createdAt")
+                    )
+                )
+            }
+            out
+        } catch (t: Throwable) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun saveGroups(groups: List<WallpaperGroup>) {
+        val arr = JSONArray()
+        groups.forEach { g ->
+            arr.put(JSONObject().put("id", g.id).put("name", g.name).put("createdAt", g.createdAt))
+        }
+        try {
+            groupsFile.writeText(arr.toString())
+        } catch (t: Throwable) {
+            // 忽略
+        }
+    }
+
+    @Synchronized
+    fun createGroup(name: String): WallpaperGroup {
+        val g = WallpaperGroup(
+            id = UUID.randomUUID().toString().replace("-", "").take(10),
+            name = name.trim(),
+            createdAt = System.currentTimeMillis()
+        )
+        saveGroups(loadGroups() + g)
+        return g
+    }
+
+    @Synchronized
+    fun renameGroup(id: String, newName: String) {
+        saveGroups(loadGroups().map { if (it.id == id) it.copy(name = newName.trim()) else it })
+    }
+
+    /** 删组不删图：组里的壁纸变成未分组 */
+    @Synchronized
+    fun deleteGroup(id: String) {
+        saveGroups(loadGroups().filterNot { it.id == id })
+        save(load().map { if (it.groupId == id) it.copy(groupId = "") else it })
+    }
+
+    companion object {
+        @Volatile
+        private var inst: WallpaperRepo? = null
+
+        fun get(ctx: Context): WallpaperRepo = inst ?: synchronized(this) {
+            inst ?: WallpaperRepo(ctx.applicationContext).also { inst = it }
+        }
+    }
+}
+
+/** 设置项：切换间隔、规则、锁屏开关、下次切换时间、轮播范围 */
+class Prefs(ctx: Context) {
+
+    private val sp = ctx.applicationContext.getSharedPreferences("bizhi_prefs", Context.MODE_PRIVATE)
+
+    var mode: String
+        get() = sp.getString("mode", "seq") ?: "seq"
+        set(v) {
+            sp.edit().putString("mode", v).apply()
+        }
+
+    /** 切换间隔，单位分钟。老版本存的是小时，这里做一次兼容读取。 */
+    var intervalMinutes: Int
+        get() = sp.getInt("minutes", sp.getInt("hours", 24) * 60)
+        set(v) {
+            sp.edit().putInt("minutes", v).apply()
+        }
+
+    /** 调度模式：interval = 按间隔轮换，daily = 每天固定时间 */
+    var scheduleMode: String
+        get() = sp.getString("scheduleMode", "interval") ?: "interval"
+        set(v) {
+            sp.edit().putString("scheduleMode", v).apply()
+        }
+
+    /** 每天固定时间，单位：从 0 点起的分钟数（420 = 07:00） */
+    var dailyMinute: Int
+        get() = sp.getInt("dailyMinute", 7 * 60)
+        set(v) {
+            sp.edit().putInt("dailyMinute", v).apply()
+        }
+
+    var lockEnabled: Boolean
+        get() = sp.getBoolean("lock", true)
+        set(v) {
+            sp.edit().putBoolean("lock", v).apply()
+        }
+
+    /** 轮播范围：all = 全部壁纸，group = 指定分组 */
+    var scopeMode: String
+        get() = sp.getString("scopeMode", "all") ?: "all"
+        set(v) {
+            sp.edit().putString("scopeMode", v).apply()
+        }
+
+    /** scopeMode = group 时轮播使用的分组 id */
+    var scopeGroupId: String?
+        get() = sp.getString("scopeGroupId", null)
+        set(v) {
+            sp.edit().putString("scopeGroupId", v).apply()
+        }
+
+    var currentFile: String?
+        get() = sp.getString("current", null)
+        set(v) {
+            sp.edit().putString("current", v).apply()
+        }
+
+    var nextAt: Long
+        get() = sp.getLong("nextAt", 0L)
+        set(v) {
+            sp.edit().putLong("nextAt", v).apply()
+        }
+
+    var lastMessage: String?
+        get() = sp.getString("msg", null)
+        set(v) {
+            sp.edit().putString("msg", v).apply()
+        }
+
+    /** 最近一次真正切换成功的时间 */
+    var lastSwitchAt: Long
+        get() = sp.getLong("lastSwitchAt", 0L)
+        set(v) {
+            sp.edit().putLong("lastSwitchAt", v).apply()
+        }
+
+    /** 最近一次切换是被谁触发的：闹钟 / 兜底 / 手动 / 补跑 */
+    var lastSource: String?
+        get() = sp.getString("lastSource", null)
+        set(v) {
+            sp.edit().putString("lastSource", v).apply()
+        }
+
+    /** 主题强调色 key（见 ACCENTS） */
+    var themeAccent: String
+        get() = sp.getString("accent", "violet") ?: "violet"
+        set(v) {
+            sp.edit().putString("accent", v).apply()
+        }
+
+    /** 外观：auto 跟随系统 / light 浅色 / dark 深色 */
+    var themeAppearance: String
+        get() = sp.getString("appearance", "auto") ?: "auto"
+        set(v) {
+            sp.edit().putString("appearance", v).apply()
+        }
+
+    /** 壁纸比例：auto 自动判断 / tablet 强制横图 / phone 强制竖图 */
+    var aspectOverride: String
+        get() = sp.getString("aspectOverride", "auto") ?: "auto"
+        set(v) {
+            sp.edit().putString("aspectOverride", v).apply()
+        }
+
+    /** 自动切换总开关：关掉后不再排闹钟，手动换壁纸仍然可用 */
+    var autoSwitch: Boolean
+        get() = sp.getBoolean("autoSwitch", true)
+        set(v) {
+            sp.edit().putBoolean("autoSwitch", v).apply()
+        }
+
+    /**
+     * 只在屏幕熄灭时切换。
+     * 默认关闭 = 到点直接换（可能看到系统重建壁纸层时的短暂黑屏）；
+     * 打开后改成就等你锁屏再换。
+     * 注意：键名用 v2，避免沿用旧版本存下的 true 导致升级后行为没变。
+     */
+    var onlyWhenScreenOff: Boolean
+        get() = sp.getBoolean("onlyWhenScreenOff2", false)
+        set(v) {
+            sp.edit().putBoolean("onlyWhenScreenOff2", v).apply()
+        }
+
+    /**
+     * 「跟随系统」模式下用的强调色。
+     * 只有在跟随系统时手动选色才会更新它，切到浅色/深色不会覆盖，
+     * 所以切回来能恢复到上次在这个模式下用的颜色。
+     */
+    var autoAccent: String
+        get() = sp.getString("autoAccent", null)
+            ?: sp.getString("lastAccent", null)
+            ?: themeAccent
+        set(v) {
+            sp.edit().putString("autoAccent", v).apply()
+        }
+}

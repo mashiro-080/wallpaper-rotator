@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">壁纸轮播</string>
+    <string name="widget_label">壁纸轮播</string>
+    <string name="widget_label_plain">壁纸轮播 · 纯净</string>
+    <string name="widget_desc">整块显示当前壁纸，右下角按钮点一下换一张</string>
+    <string name="widget_desc_plain">整块显示当前壁纸，没有按钮，点一下就换一张</string>
+</resources>
