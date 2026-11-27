@@ -20,6 +20,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -48,8 +49,8 @@ object WallpaperSetter {
     fun warmUp(ctx: Context, file: File) {
         try {
             if (!file.exists()) return
-            val out = cropCacheFile(ctx, file)
-            if (!out.exists() || out.length() <= 0L) buildCropped(ctx, file, out)
+            // 走带锁的 ensureCropped，避免和点击确认时的裁剪同时写同一个临时文件
+            ensureCropped(ctx, file, cropCacheFile(ctx, file))
         } catch (t: Throwable) {
             AppLog.d(ctx, "set", "预热失败", t)
         }
@@ -156,7 +157,8 @@ object WallpaperSetter {
                     if (alsoLock) {
                         cropped.inputStream().use { wm.setStream(it, null, true, WallpaperManager.FLAG_LOCK) }
                     }
-                    return true to "桌面和锁屏壁纸已切换"
+                    AppLog.d(ctx, "set", "重试成功 ${file.name} 锁屏=$alsoLock")
+                    return true to (if (alsoLock) "桌面和锁屏壁纸已切换" else "桌面壁纸已切换")
                 } catch (t2: Throwable) {
                     AppLog.d(ctx, "set", "重试仍失败，改用位图直设", t2)
                 }
@@ -378,8 +380,20 @@ object Rotator {
  */
 object Switcher {
 
+    /**
+     * 所有切换串行执行：闹钟、兜底、补跑、小组件、手动可能同时到达，
+     * 排队后第二个进来时 nextAt 已被前一个更新，闸门会正确跳过，不会连换两张。
+     */
+    private val lock = Any()
+
     /** 用户在主界面点名要某一张：直接设成壁纸，并重新计算下一次切换 */
-    fun applyItem(ctx: Context, item: WallpaperItem, source: String = "手动选择"): Pair<Boolean, String> {
+    fun applyItem(ctx: Context, item: WallpaperItem, source: String = "手动选择"): Pair<Boolean, String> =
+        synchronized(lock) { applyItemLocked(ctx, item, source) }
+
+    fun run(ctx: Context, source: String, force: Boolean = false): Pair<Boolean, String> =
+        synchronized(lock) { runLocked(ctx, source, force) }
+
+    private fun applyItemLocked(ctx: Context, item: WallpaperItem, source: String): Pair<Boolean, String> {
         val repo = WallpaperRepo.get(ctx)
         val prefs = Prefs(ctx)
         AppLog.d(ctx, "switch", "指定壁纸：${item.fileName}（来源=$source）")
@@ -396,7 +410,7 @@ object Switcher {
         return ok to msg
     }
 
-    fun run(ctx: Context, source: String, force: Boolean = false): Pair<Boolean, String> {
+    private fun runLocked(ctx: Context, source: String, force: Boolean): Pair<Boolean, String> {
         val prefs = Prefs(ctx)
         val now = System.currentTimeMillis()
 
@@ -571,6 +585,8 @@ object PowerHelper {
 object Scheduler {
 
     private const val TAG = "bizhi_backup_switch"
+    /** 兜底任务用唯一名称排队：每次重排直接替换旧的，不会越堆越多 */
+    private const val UNIQUE_BACKUP = "bizhi_backup_switch_unique"
     private const val ALARM_REQUEST = 1001
 
     fun intervalMs(prefs: Prefs): Long =
@@ -640,7 +656,11 @@ object Scheduler {
             .setInitialDelay(delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
             .addTag(TAG)
             .build()
-        WorkManager.getInstance(ctx).enqueue(request)
+        try {
+            WorkManager.getInstance(ctx).enqueueUniqueWork(UNIQUE_BACKUP, ExistingWorkPolicy.REPLACE, request)
+        } catch (t: Throwable) {
+            AppLog.d(ctx, "sched", "排兜底任务失败", t)
+        }
     }
 
     /** 换完一张：重新算下一次 */
@@ -716,16 +736,9 @@ object Scheduler {
         cancelPending(ctx, Prefs(ctx))
     }
 
-    /** 不改变 nextAt，只是 N 分钟后再试一次（屏幕亮着时用） */
-    fun retryLater(ctx: Context, delayMs: Long) {
-        val at = System.currentTimeMillis() + delayMs
-        armAlarm(ctx, delayMs, at)
-        enqueueBackup(ctx, delayMs + 60_000L)
-        AppLog.d(ctx, "sched", "延后到 ${AppLog.time(at)} 再试")
-    }
-
     /** 自动切换总开关 */
-    fun setAuto(ctx: Context, enabled: Boolean) {        val prefs = Prefs(ctx)
+    fun setAuto(ctx: Context, enabled: Boolean) {
+        val prefs = Prefs(ctx)
         prefs.autoSwitch = enabled
         if (enabled) {
             val due = nextDueAt(prefs)
@@ -741,7 +754,11 @@ object Scheduler {
     /** 用户改了设置：取消旧兜底任务，重新算下一次 */
     fun reschedule(ctx: Context) {
         val prefs = Prefs(ctx)
-        WorkManager.getInstance(ctx).cancelAllWorkByTag(TAG)
+        try {
+            WorkManager.getInstance(ctx).cancelAllWorkByTag(TAG)
+        } catch (t: Throwable) {
+            AppLog.d(ctx, "sched", "取消兜底任务失败", t)
+        }
         if (!prefs.autoSwitch) {
             cancelPending(ctx, prefs)
             return

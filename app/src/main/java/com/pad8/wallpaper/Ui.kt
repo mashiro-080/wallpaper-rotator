@@ -87,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -173,9 +174,11 @@ fun AppScreen() {
         onlyWhenScreenOff = prefs.onlyWhenScreenOff
     }
 
-    fun reload() {
-        list = repo.load()
-        groups = repo.loadGroups()
+    /** 壁纸库在 IO 线程读，状态回到主线程再赋值（避免后台线程直接写 Compose 状态） */
+    suspend fun reload() {
+        val (l, g) = withContext(Dispatchers.IO) { repo.load() to repo.loadGroups() }
+        list = l
+        groups = g
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -185,7 +188,13 @@ fun AppScreen() {
                 ignoringBattery = PowerHelper.isIgnoringBatteryOptimizations(ctx)
                 hasExactAlarm = PowerHelper.hasExactAlarmPermission(ctx)
                 refresh()
-                scope.launch { Scheduler.ensure(ctx) }
+                // 首次进入时注册观察者也会收到 ON_RESUME，所以启动时的 ensure 只在这里做一次。
+                // 放到 IO 线程：里面有闹钟/WorkManager/日志文件操作，可能还会「补跑」一次切换；
+                // 补跑后下次时间、当前壁纸都变了，所以完成后再刷新一遍界面。
+                scope.launch {
+                    withContext(Dispatchers.IO) { Scheduler.ensure(ctx) }
+                    refresh()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -194,10 +203,9 @@ fun AppScreen() {
 
     LaunchedEffect(Unit) {
         AppLog.d(ctx, "app", "打开 App")
-        withContext(Dispatchers.IO) { reload() }
+        reload()
         refresh()
-        Scheduler.ensure(ctx)
-        WidgetCore.refreshAll(ctx)
+        withContext(Dispatchers.IO) { WidgetCore.refreshAll(ctx) }
     }
 
     // 改了设置就立刻生效，不再有「保存」按钮
@@ -214,10 +222,8 @@ fun AppScreen() {
             val targetGroup = selectedGroup ?: ""
             scope.launch {
                 busy = true
-                val added = withContext(Dispatchers.IO) {
-                    uris.count { repo.addFromUri(it, targetGroup) != null }
-                }
-                withContext(Dispatchers.IO) { reload() }
+                val added = withContext(Dispatchers.IO) { repo.addFromUris(uris, targetGroup) }
+                reload()
                 refresh()
                 busy = false
                 val groupName = groups.firstOrNull { it.id == targetGroup }?.name
@@ -366,14 +372,14 @@ fun AppScreen() {
                         onCreate = { name ->
                             scope.launch {
                                 withContext(Dispatchers.IO) { repo.createGroup(name) }
-                                withContext(Dispatchers.IO) { reload() }
+                                reload()
                                 AppLog.d(ctx, "group", "创建分组「$name」")
                             }
                         },
                         onDelete = { g ->
                             scope.launch {
                                 withContext(Dispatchers.IO) { repo.deleteGroup(g.id) }
-                                withContext(Dispatchers.IO) { reload() }
+                                reload()
                                 if (selectedGroup == g.id) selectedGroup = null
                                 if (prefs.scopeGroupId == g.id) {
                                     prefs.scopeMode = "all"
@@ -555,7 +561,7 @@ fun AppScreen() {
                 moveTarget = null
                 scope.launch {
                     withContext(Dispatchers.IO) { repo.moveToGroup(target.id, gid) }
-                    withContext(Dispatchers.IO) { reload() }
+                    reload()
                     val name = groups.firstOrNull { it.id == gid }?.name ?: "未分组"
                     AppLog.d(ctx, "group", "把 ${target.fileName} 移到「$name」")
                     snackbar.showSnackbar("已移到「$name」")
@@ -626,7 +632,7 @@ fun AppScreen() {
                             if (prefs.currentFile == target.fileName) prefs.currentFile = null
                             repo.remove(target)
                         }
-                        withContext(Dispatchers.IO) { reload() }
+                        reload()
                         refresh()
                         AppLog.d(ctx, "library", "删除 ${target.fileName}，剩余 ${list.size} 张")
                     }
@@ -1813,8 +1819,14 @@ private fun MoveGroupDialog(
 }
 
 // ------------------------------------------------------------------ 小工具
+/** 缩略图缓存按字节计：最多占应用可用内存的 1/8，避免张数一多把内存吃满 */
 private object ThumbCache {
-    val cache = LruCache<String, ImageBitmap>(40)
+    val cache = object : LruCache<String, ImageBitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(16 * 1024, 64 * 1024)
+    ) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.asAndroidBitmap().byteCount / 1024).coerceAtLeast(1)
+    }
 }
 
 @Composable

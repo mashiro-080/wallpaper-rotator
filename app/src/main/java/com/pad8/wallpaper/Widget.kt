@@ -207,34 +207,39 @@ object WidgetCore {
     }
 }
 
+/**
+ * 在后台线程刷新某一种小组件。
+ * 用 goAsync() 告诉系统广播还没处理完，避免解码图片期间进程被当成空闲回收。
+ */
+private fun AppWidgetProvider.refreshAsync(
+    context: Context,
+    cls: Class<out AppWidgetProvider>,
+    style: WidgetCore.Style
+) {
+    val app = context.applicationContext
+    val pending = goAsync()
+    Thread {
+        try {
+            WidgetCore.refreshProvider(app, AppWidgetManager.getInstance(app), cls, style)
+        } catch (t: Throwable) {
+            AppLog.d(app, "widget", "刷新小组件失败", t)
+        } finally {
+            pending.finish()
+        }
+    }.start()
+}
+
 /** 带按钮的小组件（方案 A） */
 class SwitchWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val app = context.applicationContext
-        // 解码壁纸比较大，放到后台线程，别卡住主线程
-        Thread {
-            WidgetCore.refreshProvider(
-                app,
-                AppWidgetManager.getInstance(app),
-                SwitchWidgetProvider::class.java,
-                WidgetCore.Style.BUTTON
-            )
-        }.start()
+        refreshAsync(context, SwitchWidgetProvider::class.java, WidgetCore.Style.BUTTON)
     }
 }
 
 /** 纯净无按钮的小组件（方案 D） */
 class PlainWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val app = context.applicationContext
-        Thread {
-            WidgetCore.refreshProvider(
-                app,
-                AppWidgetManager.getInstance(app),
-                PlainWidgetProvider::class.java,
-                WidgetCore.Style.PLAIN
-            )
-        }.start()
+        refreshAsync(context, PlainWidgetProvider::class.java, WidgetCore.Style.PLAIN)
     }
 }
 

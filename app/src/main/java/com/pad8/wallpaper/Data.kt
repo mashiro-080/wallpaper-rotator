@@ -2,6 +2,7 @@ package com.pad8.wallpaper
 
 import android.content.Context
 import android.net.Uri
+import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -25,8 +26,7 @@ data class WallpaperGroup(
 /** 壁纸库：图片副本放 filesDir/wallpapers，索引 wallpapers.json，分组 groups.json */
 class WallpaperRepo private constructor(private val ctx: Context) {
 
-    private val dir: File
-        get() = File(ctx.filesDir, "wallpapers").also { if (!it.exists()) it.mkdirs() }
+    private val dir: File by lazy { File(ctx.filesDir, "wallpapers").also { it.mkdirs() } }
 
     private val indexFile: File
         get() = File(ctx.filesDir, "wallpapers.json")
@@ -36,16 +36,34 @@ class WallpaperRepo private constructor(private val ctx: Context) {
 
     fun fileOf(item: WallpaperItem): File = File(dir, item.fileName)
 
+    /** 读 JSON：AtomicFile 会在上次写入中断时自动用备份恢复 */
+    private fun readJson(f: File): String? = try {
+        val af = AtomicFile(f)
+        if (!f.exists() && !File(f.path + ".bak").exists()) null
+        else String(af.readFully(), Charsets.UTF_8)
+    } catch (t: Throwable) {
+        null
+    }
+
+    /** 写 JSON：先写备份再替换，进程中途被杀也不会把索引写成半截（半截 JSON 会让整个库「消失」） */
+    private fun writeJson(f: File, text: String) {
+        val af = AtomicFile(f)
+        var out: java.io.FileOutputStream? = null
+        try {
+            out = af.startWrite()
+            out.write(text.toByteArray(Charsets.UTF_8))
+            af.finishWrite(out)
+        } catch (t: Throwable) {
+            if (out != null) af.failWrite(out)
+            AppLog.d(ctx, "repo", "写入 ${f.name} 失败", t)
+        }
+    }
+
     // ---------- 壁纸 ----------
 
     @Synchronized
     fun load(): List<WallpaperItem> {
-        if (!indexFile.exists()) return emptyList()
-        val text = try {
-            indexFile.readText()
-        } catch (t: Throwable) {
-            return emptyList()
-        }
+        val text = readJson(indexFile) ?: return emptyList()
         return try {
             val arr = JSONArray(text)
             val out = ArrayList<WallpaperItem>(arr.length())
@@ -77,18 +95,29 @@ class WallpaperRepo private constructor(private val ctx: Context) {
                     .put("group", item.groupId)
             )
         }
-        try {
-            indexFile.writeText(arr.toString())
-        } catch (t: Throwable) {
-            // 忽略：下次写入会重试
-        }
+        writeJson(indexFile, arr.toString())
     }
 
     /** 把相册选中的图片复制进私有目录，并归入指定分组（空字符串 = 未分组） */
     @Synchronized
     fun addFromUri(uri: Uri, groupId: String = ""): WallpaperItem? {
+        val item = copyIn(uri, groupId) ?: return null
+        save(load() + item)
+        return item
+    }
+
+    /** 批量导入：逐张复制，最后只写一次索引（原来每张都要读写一遍 JSON） */
+    @Synchronized
+    fun addFromUris(uris: List<Uri>, groupId: String = ""): Int {
+        val added = uris.mapNotNull { copyIn(it, groupId) }
+        if (added.isNotEmpty()) save(load() + added)
+        return added.size
+    }
+
+    private fun copyIn(uri: Uri, groupId: String): WallpaperItem? {
         val id = UUID.randomUUID().toString().replace("-", "").take(12)
         val fileName = "$id.jpg"
+        dir.mkdirs()
         val target = File(dir, fileName)
         return try {
             val input = ctx.contentResolver.openInputStream(uri) ?: return null
@@ -99,9 +128,7 @@ class WallpaperRepo private constructor(private val ctx: Context) {
                 target.delete()
                 return null
             }
-            val item = WallpaperItem(id, fileName, System.currentTimeMillis(), groupId)
-            save(load() + item)
-            item
+            WallpaperItem(id, fileName, System.currentTimeMillis(), groupId)
         } catch (t: Throwable) {
             target.delete()
             null
@@ -124,9 +151,9 @@ class WallpaperRepo private constructor(private val ctx: Context) {
 
     @Synchronized
     fun loadGroups(): List<WallpaperGroup> {
-        if (!groupsFile.exists()) return emptyList()
+        val text = readJson(groupsFile) ?: return emptyList()
         return try {
-            val arr = JSONArray(groupsFile.readText())
+            val arr = JSONArray(text)
             val out = ArrayList<WallpaperGroup>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
@@ -150,11 +177,7 @@ class WallpaperRepo private constructor(private val ctx: Context) {
         groups.forEach { g ->
             arr.put(JSONObject().put("id", g.id).put("name", g.name).put("createdAt", g.createdAt))
         }
-        try {
-            groupsFile.writeText(arr.toString())
-        } catch (t: Throwable) {
-            // 忽略
-        }
+        writeJson(groupsFile, arr.toString())
     }
 
     @Synchronized
