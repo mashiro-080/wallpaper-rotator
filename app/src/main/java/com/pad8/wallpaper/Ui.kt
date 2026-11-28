@@ -2,6 +2,7 @@ package com.pad8.wallpaper
 
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,9 +24,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -39,7 +43,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -87,14 +90,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -110,6 +118,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -129,8 +138,29 @@ fun AppScreen() {
     val wide = widthDp >= 900
     val phone = widthDp < 600          // 手机：底部导航 + 2 列 + 紧凑布局
 
-    var page by remember { mutableStateOf(0) }
+    var showHub by remember { mutableStateOf(prefs.launchMode == "hub") }
+    var page by remember {
+        mutableStateOf(
+            when (prefs.launchMode) {
+                "last" -> prefs.lastVisitedPage
+                "fixed" -> prefs.launchFixedPage
+                else -> 0
+            }
+        )
+    }
+    var showGroups by remember { mutableStateOf(false) }
+    var launchMode by remember { mutableStateOf(prefs.launchMode) }
+    var launchFixedPage by remember { mutableStateOf(prefs.launchFixedPage) }
     val memoActions = remember { MemoPageActions() }
+    val billActions = remember { BillPageActions() }
+
+    BackHandler(enabled = !showHub) {
+        if (page == 0 && showGroups) {
+            showGroups = false
+        } else {
+            showHub = true
+        }
+    }
 
     var list by remember { mutableStateOf<List<WallpaperItem>>(emptyList()) }
     var groups by remember { mutableStateOf<List<WallpaperGroup>>(emptyList()) }
@@ -264,6 +294,20 @@ fun AppScreen() {
         }
     }
 
+    if (showHub) {
+        LaunchHubScreen(
+            wide = wide,
+            phone = phone,
+            onSelectModule = { target ->
+                page = target
+                showGroups = false
+                prefs.lastVisitedPage = target
+                showHub = false
+            }
+        )
+        return
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -273,7 +317,11 @@ fun AppScreen() {
                     NavItems.forEachIndexed { i, item ->
                         NavigationBarItem(
                             selected = page == i,
-                            onClick = { page = i },
+                            onClick = {
+                                if (i == 0) showGroups = false
+                                page = i
+                                prefs.lastVisitedPage = i
+                            },
                             icon = { Icon(item.icon, contentDescription = item.label) },
                             label = { Text(item.label) },
                             colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
@@ -289,7 +337,7 @@ fun AppScreen() {
             }
         },
         floatingActionButton = {
-            if (page == 0) {
+            if (page == 0 && !showGroups) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -305,7 +353,7 @@ fun AppScreen() {
                         )
                     }
                 )
-            } else if (page == 2) {
+            } else if (page == 1) {
                 ExtendedFloatingActionButton(
                     onClick = { memoActions.onFabClick() },
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -314,6 +362,14 @@ fun AppScreen() {
                     text = {
                         Text(if (memoActions.activeSubTab == 0) "新建待办" else "新建备忘")
                     }
+                )
+            } else if (page == 2) {
+                ExtendedFloatingActionButton(
+                    onClick = { billActions.onFabClick() },
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = { Text("记一笔") }
                 )
             }
         }
@@ -329,7 +385,11 @@ fun AppScreen() {
                     NavItems.forEachIndexed { i, item ->
                         NavigationRailItem(
                             selected = page == i,
-                            onClick = { page = i },
+                            onClick = {
+                                if (i == 0) showGroups = false
+                                page = i
+                                prefs.lastVisitedPage = i
+                            },
                             icon = { Icon(item.icon, contentDescription = item.label) },
                             label = { Text(item.label) },
                             colors = androidx.compose.material3.NavigationRailItemDefaults.colors(
@@ -345,70 +405,83 @@ fun AppScreen() {
             }
             Box(Modifier.weight(1f)) {
                 when (page) {
-                    0 -> WallpapersPage(
-                        wide = wide,
-                        phone = phone,
-                        currentFile = currentWallpaperFile,
-                        nextAt = nextAt,
-                        mode = mode,
-                        scheduleLabel = scheduleLabel,
-                        scopeLabel = scopeLabel,
-                        busy = busy,
-                        list = visible,
-                        total = list.size,
-                        groups = groups,
-                        selectedGroup = selectedGroup,
-                        hasPermissionWarning = !ignoringBattery || !hasExactAlarm,
-                        onSwitch = { switchNow() },
-                        autoEnabled = autoSwitch,
-                        onResumeAuto = {
-                            Scheduler.setAuto(ctx, true)
-                            refresh()
-                        },
-                        onSelectGroup = { selectedGroup = it },
-                        onOpenGroups = { page = 1 },
-                        onOpenKeepAlive = { showKeepAlive = true },
-                        onDelete = { pendingDelete = it },
-                        onLongPress = { moveTarget = it },
-                        onTap = { pendingSwitch = it }
-                    )
-                    1 -> GroupsPage(
-                        wide = wide,
-                        phone = phone,
-                        groups = groups,
-                        allCount = list.size,
-                        ungroupedCount = list.count { it.groupId.isEmpty() },
-                        coverOf = { gid -> list.firstOrNull { it.groupId == gid } },
-                        countOf = { gid -> list.count { it.groupId == gid } },
-                        onCreate = { name ->
-                            scope.launch {
-                                withContext(Dispatchers.IO) { repo.createGroup(name) }
-                                reload()
-                                AppLog.d(ctx, "group", "创建分组「$name」")
-                            }
-                        },
-                        onDelete = { g ->
-                            scope.launch {
-                                withContext(Dispatchers.IO) { repo.deleteGroup(g.id) }
-                                reload()
-                                if (selectedGroup == g.id) selectedGroup = null
-                                if (prefs.scopeGroupId == g.id) {
-                                    prefs.scopeMode = "all"
-                                    prefs.scopeGroupId = null
+                    0 -> if (showGroups) {
+                        GroupsPage(
+                            wide = wide,
+                            phone = phone,
+                            groups = groups,
+                            allCount = list.size,
+                            ungroupedCount = list.count { it.groupId.isEmpty() },
+                            coverOf = { gid -> list.firstOrNull { it.groupId == gid } },
+                            countOf = { gid -> list.count { it.groupId == gid } },
+                            onBack = { showGroups = false },
+                            onCreate = { name ->
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { repo.createGroup(name) }
+                                    reload()
+                                    AppLog.d(ctx, "group", "创建分组「$name」")
                                 }
-                                refresh()
-                                AppLog.d(ctx, "group", "删除分组「${g.name}」")
+                            },
+                            onDelete = { g ->
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { repo.deleteGroup(g.id) }
+                                    reload()
+                                    if (selectedGroup == g.id) selectedGroup = null
+                                    if (prefs.scopeGroupId == g.id) {
+                                        prefs.scopeMode = "all"
+                                        prefs.scopeGroupId = null
+                                    }
+                                    refresh()
+                                    AppLog.d(ctx, "group", "删除分组「${g.name}」")
+                                }
+                            },
+                            onOpen = { g ->
+                                selectedGroup = g.id
+                                showGroups = false
                             }
-                        },
-                        onOpen = { g ->
-                            selectedGroup = g.id
-                            page = 0
-                        }
-                    )
-                    2 -> MemoPage(
+                        )
+                    } else {
+                        WallpapersPage(
+                            wide = wide,
+                            phone = phone,
+                            currentFile = currentWallpaperFile,
+                            nextAt = nextAt,
+                            mode = mode,
+                            scheduleLabel = scheduleLabel,
+                            scopeLabel = scopeLabel,
+                            busy = busy,
+                            list = visible,
+                            total = list.size,
+                            groups = groups,
+                            selectedGroup = selectedGroup,
+                            hasPermissionWarning = !ignoringBattery || !hasExactAlarm,
+                            onSwitch = { switchNow() },
+                            autoEnabled = autoSwitch,
+                            onResumeAuto = {
+                                Scheduler.setAuto(ctx, true)
+                                refresh()
+                            },
+                            onSelectGroup = { selectedGroup = it },
+                            onOpenGroups = { showGroups = true },
+                            onOpenKeepAlive = { showKeepAlive = true },
+                            onReturnHub = { showHub = true },
+                            onDelete = { pendingDelete = it },
+                            onLongPress = { moveTarget = it },
+                            onTap = { pendingSwitch = it }
+                        )
+                    }
+                    1 -> MemoPage(
                         wide = wide,
                         phone = phone,
                         actions = memoActions,
+                        onReturnHub = { showHub = true },
+                        onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+                    )
+                    2 -> BillPage(
+                        wide = wide,
+                        phone = phone,
+                        actions = billActions,
+                        onReturnHub = { showHub = true },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
                     else -> SettingsPage(
@@ -416,6 +489,17 @@ fun AppScreen() {
                         phone = phone,
                         accentKey = ThemeHolder.accentKey,
                         appearance = ThemeHolder.appearance,
+                        launchMode = launchMode,
+                        launchFixedPage = launchFixedPage,
+                        onLaunchMode = { m ->
+                            launchMode = m
+                            prefs.launchMode = m
+                        },
+                        onLaunchFixedPage = { idx ->
+                            launchFixedPage = idx
+                            prefs.launchFixedPage = idx
+                        },
+                        onReturnHub = { showHub = true },
                         onAccent = { ThemeHolder.setAccent(ctx, it) },
                         onAppearance = { key -> ThemeHolder.setAppearance(ctx, key) },
                         intervalMinutes = intervalMinutes,
@@ -481,7 +565,8 @@ fun AppScreen() {
                         onLog = {
                             logText = AppLog.read(ctx)
                             showLog = true
-                        }
+                        },
+                        onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
                 }
 
@@ -666,10 +751,301 @@ private data class NavItem(val label: String, val icon: ImageVector)
 
 private val NavItems = listOf(
     NavItem("壁纸", Icons.Filled.Home),
-    NavItem("分组", Icons.Filled.List),
     NavItem("记事", MemoNavIcon),
+    NavItem("记账", BillNavIcon),
     NavItem("设置", Icons.Filled.Settings)
 )
+
+private val GroupBackIcon: ImageVector by lazy {
+    ImageVector.Builder("GroupBack", 24.dp, 24.dp, 24f, 24f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.1f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(19f, 12f)
+            lineTo(5f, 12f)
+            moveTo(11f, 6f)
+            lineTo(5f, 12f)
+            lineTo(11f, 18f)
+        }
+    }.build()
+}
+
+private val HubHomeIcon: ImageVector by lazy {
+    ImageVector.Builder("HubHome", 24.dp, 24.dp, 24f, 24f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.0f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(4f, 11f)
+            lineTo(12f, 4f)
+            lineTo(20f, 11f)
+            moveTo(6.5f, 10.5f)
+            lineTo(6.5f, 19f)
+            lineTo(17.5f, 19f)
+            lineTo(17.5f, 10.5f)
+        }
+    }.build()
+}
+
+/** 各模块顶部右上角的轻量「返回起始页」图标按钮 */
+@Composable
+internal fun HubReturnButton(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = HubHomeIcon,
+            contentDescription = "返回起始页",
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+// ------------------------------------------------------------------ 极简纯净起始选择页（5 板块同画风看板娘）
+
+private data class HubEntrySpec(
+    val pageIndex: Int,
+    val title: String,
+    val subtitle: String,
+    val drawableRes: Int,
+    val lightTint: Color
+)
+
+@Composable
+private fun LaunchHubScreen(
+    wide: Boolean,
+    phone: Boolean,
+    onSelectModule: (Int) -> Unit
+) {
+    val dark = isSystemInDarkTheme().let { sys ->
+        when (ThemeHolder.appearance) {
+            "dark" -> true
+            "light" -> false
+            else -> sys
+        }
+    }
+    var timeTick by remember { mutableStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                timeTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val greeting = remember(timeTick) {
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        when (h) {
+            in 5..10 -> "早上好"
+            in 11..13 -> "中午好"
+            in 14..17 -> "下午好"
+            else -> "晚上好"
+        }
+    }
+    val dateFooter = remember(timeTick) {
+        SimpleDateFormat("M月d日 · EEEE", Locale.CHINA).format(Date())
+    }
+    val entries = remember {
+        listOf(
+            HubEntrySpec(0, "壁纸", "轮播与分组", R.drawable.mascot_wallpaper, Color(0xFFF1ECFD)),
+            HubEntrySpec(1, "记事", "待办与备忘", R.drawable.mascot_memo, Color(0xFFEBF0FD)),
+            HubEntrySpec(2, "记账", "支出与统计", R.drawable.mascot_bill, Color(0xFFFBEEF5)),
+            HubEntrySpec(3, "设置", "主题与偏好", R.drawable.mascot_settings, Color(0xFFF0EFF8))
+        )
+    }
+
+    val topGlow = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (dark) 0.28f else 0.42f)
+    val bgColor = MaterialTheme.colorScheme.background
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    0f to topGlow,
+                    0.38f to bgColor,
+                    1f to bgColor
+                )
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = if (wide) 36.dp else 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // 顶部居中看板娘（全局迎宾）与问候语
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(top = if (wide) 20.dp else 28.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (wide) 124.dp else 104.dp)
+                        .clip(RoundedCornerShape(if (wide) 34.dp else 28.dp))
+                        .border(
+                            width = 2.dp,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                            shape = RoundedCornerShape(if (wide) 34.dp else 28.dp)
+                        )
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.mascot_global),
+                        contentDescription = "全局看板娘",
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = greeting,
+                    style = if (wide) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "选择今天想进入的工具",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(Modifier.height(if (wide) 28.dp else 24.dp))
+
+            // 4 张纯净模块大卡（平板横屏 1×4 居中画廊，手机 2×2 舒展方卡）
+            if (wide) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 960.dp)
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    entries.forEach { e ->
+                        LaunchHubCard(
+                            entry = e,
+                            dark = dark,
+                            tall = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSelectModule(e.pageIndex) }
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 440.dp)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    entries.chunked(2).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            row.forEach { e ->
+                                LaunchHubCard(
+                                    entry = e,
+                                    dark = dark,
+                                    tall = false,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { onSelectModule(e.pageIndex) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            Text(
+                text = dateFooter,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun LaunchHubCard(
+    entry: HubEntrySpec,
+    dark: Boolean,
+    tall: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val cardColor = if (dark) MaterialTheme.colorScheme.surfaceContainer else entry.lightTint
+    val borderColor = if (dark) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.85f)
+    Surface(
+        color = cardColor,
+        shape = RoundedCornerShape(24.dp),
+        tonalElevation = if (dark) 2.dp else 0.dp,
+        modifier = modifier
+            .height(if (tall) 224.dp else 184.dp)
+            .border(1.2.dp, borderColor, RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(24.dp))
+            .clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = if (tall) 18.dp else 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (tall) 114.dp else 94.dp)
+                    .clip(RoundedCornerShape(if (tall) 26.dp else 22.dp))
+                    .border(
+                        1.5.dp,
+                        Color.White.copy(alpha = if (dark) 0.18f else 0.9f),
+                        RoundedCornerShape(if (tall) 26.dp else 22.dp)
+                    )
+            ) {
+                Image(
+                    painter = painterResource(entry.drawableRes),
+                    contentDescription = entry.title,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+            Spacer(Modifier.height(if (tall) 14.dp else 10.dp))
+            Text(
+                text = entry.title,
+                style = if (tall) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = entry.subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
 
 // ------------------------------------------------------------------ 壁纸页
 @Composable
@@ -693,6 +1069,7 @@ private fun WallpapersPage(
     onSelectGroup: (String?) -> Unit,
     onOpenGroups: () -> Unit,
     onOpenKeepAlive: () -> Unit,
+    onReturnHub: () -> Unit,
     onDelete: (WallpaperItem) -> Unit,
     onLongPress: (WallpaperItem) -> Unit,
     onTap: (WallpaperItem) -> Unit
@@ -700,12 +1077,19 @@ private fun WallpapersPage(
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(if (wide) 16.dp else 10.dp))
-            Text(
-                text = "壁纸轮播",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "壁纸轮播",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                HubReturnButton(onClick = onReturnHub)
+            }
             Text(
                 text = (if (mode == "rand") "随机" else "顺序") + "切换 · " + scheduleLabel + " · 桌面 + 锁屏",
                 style = MaterialTheme.typography.bodyMedium,
@@ -1028,6 +1412,7 @@ private fun GroupsPage(
     ungroupedCount: Int,
     coverOf: (String) -> WallpaperItem?,
     countOf: (String) -> Int,
+    onBack: () -> Unit,
     onCreate: (String) -> Unit,
     onDelete: (WallpaperGroup) -> Unit,
     onOpen: (WallpaperGroup) -> Unit
@@ -1038,11 +1423,31 @@ private fun GroupsPage(
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(if (wide) 16.dp else 10.dp))
-            Text(
-                text = "分组",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .clickable { onBack() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = GroupBackIcon,
+                        contentDescription = "返回壁纸",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                Text(
+                    text = "分组",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
             Text(
                 text = "${groups.size} 个分组 · 未分组 $ungroupedCount 张 · 点封面进入该组",
                 style = MaterialTheme.typography.bodyMedium,
@@ -1227,6 +1632,11 @@ private fun SettingsPage(
     phone: Boolean,
     accentKey: String,
     appearance: String,
+    launchMode: String,
+    launchFixedPage: Int,
+    onLaunchMode: (String) -> Unit,
+    onLaunchFixedPage: (Int) -> Unit,
+    onReturnHub: () -> Unit,
     autoSwitch: Boolean,
     onAutoSwitch: (Boolean) -> Unit,
     intervalMinutes: Int,
@@ -1254,7 +1664,8 @@ private fun SettingsPage(
     onScopeMode: (String) -> Unit,
     onScopeGroup: (String) -> Unit,
     onKeepAlive: () -> Unit,
-    onLog: () -> Unit
+    onLog: () -> Unit,
+    onShowMessage: (String) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1263,12 +1674,61 @@ private fun SettingsPage(
             .padding(horizontal = 20.dp)
     ) {
         Spacer(Modifier.height(16.dp))
-        Text(
-            text = "设置",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "设置",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            HubReturnButton(onClick = onReturnHub)
+        }
         Spacer(Modifier.height(16.dp))
+
+        SectionCard(title = "启动方式") {
+            Text(
+                text = "自定义每次打开 App 时默认显示的界面",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "hub" to "显示起始页",
+                    "last" to "记住上次模块",
+                    "fixed" to "固定直达"
+                ).forEach { (k, lb) ->
+                    FilterChip(
+                        selected = launchMode == k,
+                        onClick = { onLaunchMode(k) },
+                        label = { Text(lb) },
+                        colors = chipColors()
+                    )
+                }
+            }
+            if (launchMode == "fixed") {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0 to "壁纸", 1 to "记事", 2 to "记账", 3 to "设置").forEach { (idx, lb) ->
+                        FilterChip(
+                            selected = launchFixedPage == idx,
+                            onClick = { onLaunchFixedPage(idx) },
+                            label = { Text(lb) },
+                            colors = chipColors()
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
 
         SectionCard(title = "自动切换") {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1560,8 +2020,11 @@ private fun SettingsPage(
         TodoWidgetSettingsCard()
 
         Spacer(Modifier.height(12.dp))
+        BillSettingsCard(onShowMessage = onShowMessage)
+
+        Spacer(Modifier.height(12.dp))
         Text(
-            text = "小组件：长按桌面空白处 → 小组件 → 壁纸轮播（带按钮）/ 壁纸轮播·纯净 / 壁纸轮播·待办清单",
+            text = "小组件：长按桌面空白处 → 小组件 → Violet Toolbox · 壁纸 / 壁纸纯净 / 待办 2×2 / 4×2 / 2×4",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

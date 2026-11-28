@@ -21,14 +21,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -37,16 +42,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -72,6 +81,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -81,9 +92,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -161,6 +174,148 @@ private fun formatMemoTime(ms: Long): String {
     return memoTimeFmt.get()?.format(Date(ms)) ?: ""
 }
 
+/** 小米笔记风格时间戳，例如「11月28日 晚上10:52」 */
+private fun formatMemoEditorTime(ms: Long): String {
+    val target = if (ms > 0L) ms else System.currentTimeMillis()
+    val cal = Calendar.getInstance().apply { timeInMillis = target }
+    val month = cal.get(Calendar.MONTH) + 1
+    val day = cal.get(Calendar.DAY_OF_MONTH)
+    val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+    val minute = cal.get(Calendar.MINUTE)
+    val period = when (hour24) {
+        in 0..5 -> "凌晨"
+        in 6..11 -> "上午"
+        12 -> "中午"
+        in 13..17 -> "下午"
+        else -> "晚上"
+    }
+    val hour12 = when {
+        hour24 == 0 -> 12
+        hour24 > 12 -> hour24 - 12
+        else -> hour24
+    }
+    return String.format(Locale.CHINA, "%d月%d日 %s%d:%02d", month, day, period, hour12, minute)
+}
+
+private val EditorBackIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorBack", 24.dp, 24.dp, 24f, 24f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.1f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(19f, 12f)
+            lineTo(5f, 12f)
+            moveTo(11f, 6f)
+            lineTo(5f, 12f)
+            lineTo(11f, 18f)
+        }
+    }.build()
+}
+
+private val EditorPinFilledIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorPinFilled", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(7f, 4f)
+            lineTo(17f, 4f)
+            lineTo(15.5f, 11f)
+            lineTo(18.5f, 14f)
+            lineTo(13f, 14f)
+            lineTo(13f, 21f)
+            lineTo(11f, 21f)
+            lineTo(11f, 14f)
+            lineTo(5.5f, 14f)
+            lineTo(8.5f, 11f)
+            close()
+        }
+    }.build()
+}
+
+private val EditorPinOutlineIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorPinOutline", 24.dp, 24.dp, 24f, 24f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(7.5f, 4.5f)
+            lineTo(16.5f, 4.5f)
+            lineTo(15f, 11f)
+            lineTo(18f, 14f)
+            lineTo(6f, 14f)
+            lineTo(9f, 11f)
+            close()
+            moveTo(12f, 14f)
+            lineTo(12f, 20.5f)
+        }
+    }.build()
+}
+
+private val EditorPhotoIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorPhoto", 24.dp, 24.dp, 24f, 24f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(5f, 5f)
+            lineTo(19f, 5f)
+            quadTo(21f, 5f, 21f, 7f)
+            lineTo(21f, 17f)
+            quadTo(21f, 19f, 19f, 19f)
+            lineTo(5f, 19f)
+            quadTo(3f, 19f, 3f, 17f)
+            lineTo(3f, 7f)
+            quadTo(3f, 5f, 5f, 5f)
+            close()
+            moveTo(4.5f, 16.5f)
+            lineTo(9.5f, 11.5f)
+            lineTo(13f, 15f)
+            lineTo(15.5f, 12.5f)
+            lineTo(19.5f, 16.5f)
+        }
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(8.5f, 8.2f)
+            arcTo(1.3f, 1.3f, 0f, true, true, 8.49f, 8.2f)
+            close()
+        }
+    }.build()
+}
+
+private val EditorMoreIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorMore", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(12f, 5.2f)
+            arcTo(1.6f, 1.6f, 0f, true, true, 11.99f, 5.2f)
+            close()
+            moveTo(12f, 10.4f)
+            arcTo(1.6f, 1.6f, 0f, true, true, 11.99f, 10.4f)
+            close()
+            moveTo(12f, 15.6f)
+            arcTo(1.6f, 1.6f, 0f, true, true, 11.99f, 15.6f)
+            close()
+        }
+    }.build()
+}
+
+private val EditorChevronDownIcon: ImageVector by lazy {
+    ImageVector.Builder("EditorChevronDown", 16.dp, 16.dp, 16f, 16f).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.7f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(4.2f, 6.2f)
+            lineTo(8f, 10f)
+            lineTo(11.8f, 6.2f)
+        }
+    }.build()
+}
+
 private object MemoThumbCache {
     val cache = object : LruCache<String, ImageBitmap>(
         (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(8 * 1024, 24 * 1024)
@@ -202,6 +357,7 @@ fun MemoPage(
     wide: Boolean,
     phone: Boolean,
     actions: MemoPageActions,
+    onReturnHub: () -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val ctx = LocalContext.current.applicationContext
@@ -306,12 +462,19 @@ fun MemoPage(
         // 顶部标题与状态卡（严格沿用 WallpapersPage 节奏，去掉小组件按钮）
         Column(Modifier.padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(if (wide) 16.dp else 10.dp))
-            Text(
-                text = "记事",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "记事",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                HubReturnButton(onClick = onReturnHub)
+            }
             Text(
                 text = "待办自动同步桌面小组件 · 支持图文备忘",
                 style = MaterialTheme.typography.bodyMedium,
@@ -601,6 +764,7 @@ fun MemoPage(
     if (showNewMemo || editingMemo != null) {
         MemoEditorDialog(
             initial = editingMemo,
+            wide = wide,
             repo = repo,
             categories = categories,
             defaultCategoryId = selectedCategory,
@@ -956,29 +1120,52 @@ private fun MemoCard(
                 )
             }
             if (note.images.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    note.images.take(4).forEach { fn ->
-                        val f = remember(fn) { repo.imageFile(fn) }
-                        val thumb = rememberMemoThumb(f, 360)
-                        Box(
-                            modifier = Modifier
-                                .size(width = 92.dp, height = 68.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .clickable { onImageClick(f) }
-                        ) {
-                            if (thumb != null) {
-                                Image(
-                                    bitmap = thumb,
-                                    contentDescription = null,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
+                val firstImg = note.images.first()
+                if (note.images.size == 1 && firstImg.startsWith("bill_chart_")) {
+                    val f = remember(firstImg) { repo.imageFile(firstImg) }
+                    val thumb = rememberMemoThumb(f, 720)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(136.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                            .clickable { onImageClick(f) }
+                    ) {
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb,
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Fit
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        note.images.take(4).forEach { fn ->
+                            val f = remember(fn) { repo.imageFile(fn) }
+                            val thumb = rememberMemoThumb(f, 360)
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 92.dp, height = 68.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable { onImageClick(f) }
+                            ) {
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = null,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
                             }
                         }
                     }
@@ -1162,9 +1349,17 @@ private fun TodoEditorDialog(
     }
 }
 
+/**
+ * 参考小米原生笔记的全屏备忘录编辑器：
+ * - 整页铺满无边框大标题 + 正文自由画布，正文可视空间最大化
+ * - 顶部精简栏：左侧返回（自动保存），右侧置顶 / 插图 / 更多（删除）/ 保存
+ * - 副行一体化显示时间、实时字数与可点选分类胶囊，不占用多余纵向空间
+ * - 平板横屏自动居中 800dp 舒适阅读列，手机全宽展开
+ */
 @Composable
-private fun MemoEditorDialog(
+internal fun MemoEditorDialog(
     initial: MemoNote?,
+    wide: Boolean,
     repo: MemoRepo,
     categories: List<MemoCategory>,
     defaultCategoryId: String,
@@ -1175,17 +1370,81 @@ private fun MemoEditorDialog(
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf(initial?.title ?: "") }
     var content by remember { mutableStateOf(initial?.content ?: "") }
+    var extraContent by remember { mutableStateOf(initial?.extraContent ?: "") }
     var pinned by remember { mutableStateOf(initial?.pinned ?: false) }
     var catId by remember { mutableStateOf(initial?.categoryId ?: defaultCategoryId) }
     var images by remember { mutableStateOf(initial?.images ?: emptyList()) }
     var addedInSession by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showCatMenu by remember { mutableStateOf(false) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var previewFile by remember { mutableStateOf<File?>(null) }
+    var closed by remember { mutableStateOf(false) }
 
-    fun dismissAndCleanup() {
-        val toClean = addedInSession
-        if (toClean.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+    val openedAt = remember(initial?.id) { initial?.updatedAt?.takeIf { it > 0L } ?: System.currentTimeMillis() }
+    val charCount = remember(content, extraContent) {
+        content.count { !it.isWhitespace() } + extraContent.count { !it.isWhitespace() }
+    }
+    val currentCatName = remember(categories, catId) {
+        if (catId.isEmpty()) null else categories.firstOrNull { it.id == catId }?.name
+    }
+
+    /** 返回或点保存时的统一落盘逻辑：有内容且有改动自动保存；空新建直接关闭；已清空旧笔记自动删除 */
+    fun saveAndClose() {
+        if (closed) return
+        closed = true
+        val trimmedTitle = title.trim()
+        val trimmedContent = content.trim()
+        val trimmedExtra = extraContent.trim()
+        val hasContent = trimmedTitle.isNotEmpty() || trimmedContent.isNotEmpty() || trimmedExtra.isNotEmpty() || images.isNotEmpty()
+        val changed = if (initial == null) {
+            hasContent
+        } else {
+            trimmedTitle != initial.title ||
+                trimmedContent != initial.content ||
+                trimmedExtra != initial.extraContent ||
+                pinned != initial.pinned ||
+                catId != initial.categoryId ||
+                images != initial.images
         }
-        onDismiss()
+
+        when {
+            !hasContent && initial == null -> {
+                val toClean = addedInSession
+                if (toClean.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+                }
+                onDismiss()
+            }
+            !hasContent && initial != null -> {
+                val toClean = addedInSession
+                if (toClean.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+                }
+                onDelete?.invoke() ?: onDismiss()
+            }
+            !changed -> {
+                onDismiss()
+            }
+            else -> {
+                val removedOld = initial?.images?.filterNot { it in images }.orEmpty()
+                if (removedOld.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) { removedOld.forEach { repo.deleteImageFile(it) } }
+                }
+                onSave(
+                    MemoNote(
+                        id = initial?.id ?: "",
+                        title = trimmedTitle,
+                        content = trimmedContent,
+                        extraContent = trimmedExtra,
+                        pinned = pinned,
+                        categoryId = catId,
+                        images = images,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
     }
 
     val imgPicker = rememberLauncherForActivityResult(
@@ -1200,147 +1459,560 @@ private fun MemoEditorDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = ::dismissAndCleanup,
-        title = { Text(if (initial == null) "新建备忘录" else "编辑备忘录") },
-        text = {
+    Dialog(
+        onDismissRequest = ::saveAndClose,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxSize()
+        ) {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
             ) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("标题") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it },
-                    label = { Text("内容") },
-                    minLines = 3,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("置顶备忘", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    Switch(checked = pinned, onCheckedChange = { pinned = it })
-                }
-                if (categories.isNotEmpty()) {
+                // 顶部极简栏（小米原生笔记风格）
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = if (wide) 16.dp else 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable { saveAndClose() }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilterChip(
-                            selected = catId.isEmpty(),
-                            onClick = { catId = "" },
-                            label = { Text("未分类") },
-                            colors = memoChipColors()
+                        Icon(
+                            imageVector = EditorBackIcon,
+                            contentDescription = "返回并自动保存",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
                         )
-                        categories.forEach { c ->
-                            FilterChip(
-                                selected = catId == c.id,
-                                onClick = { catId = c.id },
-                                label = { Text(c.name) },
-                                colors = memoChipColors()
+                        if (wide) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "全部备忘录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.weight(1f))
+
+                    // 置顶开关
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (pinned) MaterialTheme.colorScheme.primaryContainer
+                                else Color.Transparent
+                            )
+                            .clickable { pinned = !pinned },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (pinned) EditorPinFilledIcon else EditorPinOutlineIcon,
+                            contentDescription = if (pinned) "取消置顶" else "置顶备忘",
+                            tint = if (pinned) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+
+                    // 插入图片
+                    IconButton(onClick = {
+                        imgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) {
+                        Icon(
+                            imageVector = EditorPhotoIcon,
+                            contentDescription = "插入图片",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    // 更多菜单（分类 / 删除）
+                    Box {
+                        IconButton(onClick = { showMoreMenu = true }) {
+                            Icon(
+                                imageVector = EditorMoreIcon,
+                                contentDescription = "更多",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMoreMenu,
+                            onDismissRequest = { showMoreMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(if (pinned) "取消置顶" else "置顶备忘") },
+                                onClick = {
+                                    pinned = !pinned
+                                    showMoreMenu = false
+                                }
+                            )
+                            if (categories.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("切换分类") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showCatMenu = true
+                                    }
+                                )
+                            }
+                            if (onDelete != null) {
+                                DropdownMenuItem(
+                                    text = { Text("删除备忘录", color = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showDeleteConfirm = true
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+
+                    // 保存按钮（手机圆形 ✓ / 平板胶囊「保存」）
+                    if (wide) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { saveAndClose() }
+                        ) {
+                            Text(
+                                text = "保存",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp)
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                                .clickable { saveAndClose() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Check,
+                                contentDescription = "保存",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(19.dp)
                             )
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("图片附件（${images.size}）", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        imgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    }) { Text("+ 插入图片") }
-                }
-                if (images.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+
+                // 主书写与阅读画布（占满全屏剩余空间）
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = if (wide) 800.dp else Dp.Infinity)
+                            .fillMaxWidth()
+                            .padding(
+                                start = if (wide) 36.dp else 22.dp,
+                                end = if (wide) 36.dp else 22.dp,
+                                top = if (wide) 14.dp else 8.dp,
+                                bottom = 48.dp
+                            )
                     ) {
-                        images.forEach { fn ->
-                            val f = remember(fn) { repo.imageFile(fn) }
-                            val thumb = rememberMemoThumb(f, 300)
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                if (thumb != null) {
-                                    Image(
-                                        bitmap = thumb,
-                                        contentDescription = null,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Crop
-                                    )
+                        // 无边框大号标题
+                        BasicTextField(
+                            value = title,
+                            onValueChange = { title = it.replace("\n", " ") },
+                            textStyle = TextStyle(
+                                fontSize = if (wide) 28.sp else 24.sp,
+                                lineHeight = if (wide) 36.sp else 32.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.fillMaxWidth(),
+                            decorationBox = { inner ->
+                                Box(Modifier.fillMaxWidth()) {
+                                    if (title.isEmpty()) {
+                                        Text(
+                                            text = "标题",
+                                            fontSize = if (wide) 28.sp else 24.sp,
+                                            lineHeight = if (wide) 36.sp else 32.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                        )
+                                    }
+                                    inner()
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(3.dp)
-                                        .size(20.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.Black.copy(alpha = 0.55f))
-                                        .clickable {
-                                            images = images - fn
-                                            if (fn in addedInSession) {
-                                                addedInSession = addedInSession - fn
-                                                scope.launch(Dispatchers.IO) { repo.deleteImageFile(fn) }
+                            }
+                        )
+
+                        Spacer(Modifier.height(10.dp))
+
+                        // 副行：时间 | 字数 + 可点选分类胶囊 + 置顶标记
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "${formatMemoEditorTime(openedAt)}  |  ${charCount}字",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                            )
+                            if (categories.isNotEmpty()) {
+                                Box {
+                                    Surface(
+                                        color = if (currentCatName != null) MaterialTheme.colorScheme.primaryContainer
+                                        else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable { showCatMenu = true }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            Text(
+                                                text = currentCatName ?: "未分类",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (currentCatName != null) MaterialTheme.colorScheme.onPrimaryContainer
+                                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Icon(
+                                                imageVector = EditorChevronDownIcon,
+                                                contentDescription = null,
+                                                tint = if (currentCatName != null) MaterialTheme.colorScheme.onPrimaryContainer
+                                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = showCatMenu,
+                                        onDismissRequest = { showCatMenu = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("未分类") },
+                                            onClick = {
+                                                catId = ""
+                                                showCatMenu = false
                                             }
-                                        },
-                                    contentAlignment = Alignment.Center
+                                        )
+                                        categories.forEach { c ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = c.name,
+                                                        fontWeight = if (c.id == catId) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (c.id == catId) MaterialTheme.colorScheme.primary
+                                                        else MaterialTheme.colorScheme.onSurface
+                                                    )
+                                                },
+                                                onClick = {
+                                                    catId = c.id
+                                                    showCatMenu = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (pinned && wide) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                    shape = RoundedCornerShape(12.dp)
                                 ) {
-                                    Icon(Icons.Filled.Close, contentDescription = "移除", tint = Color.White, modifier = Modifier.size(12.dp))
+                                    Text(
+                                        text = "已置顶",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                                    )
                                 }
                             }
                         }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = title.isNotBlank() || content.isNotBlank() || images.isNotEmpty(),
-                onClick = {
-                    val removedOld = initial?.images?.filterNot { it in images }.orEmpty()
-                    if (removedOld.isNotEmpty()) {
-                        scope.launch(Dispatchers.IO) { removedOld.forEach { repo.deleteImageFile(it) } }
-                    }
-                    onSave(
-                        MemoNote(
-                            id = initial?.id ?: "",
-                            title = title.trim(),
-                            content = content.trim(),
-                            pinned = pinned,
-                            categoryId = catId,
-                            images = images,
-                            updatedAt = System.currentTimeMillis()
+
+                        Spacer(Modifier.height(18.dp))
+
+                        // 无边框全幅正文输入区（有下方图表与明细时自适应内容高度，纯文字时给足 460dp 点击区）
+                        BasicTextField(
+                            value = content,
+                            onValueChange = { content = it },
+                            textStyle = TextStyle(
+                                fontSize = if (wide) 17.sp else 16.sp,
+                                lineHeight = if (wide) 29.sp else 27.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(
+                                    minHeight = when {
+                                        extraContent.isNotEmpty() -> 80.dp
+                                        images.isEmpty() -> 460.dp
+                                        else -> 220.dp
+                                    }
+                                ),
+                            decorationBox = { inner ->
+                                Box(Modifier.fillMaxWidth()) {
+                                    if (content.isEmpty()) {
+                                        Text(
+                                            text = "开始书写...",
+                                            fontSize = if (wide) 17.sp else 16.sp,
+                                            lineHeight = if (wide) 29.sp else 27.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+                                        )
+                                    }
+                                    inner()
+                                }
+                            }
                         )
-                    )
-                }
-            ) { Text("保存") }
-        },
-        dismissButton = {
-            Row {
-                if (onDelete != null) {
-                    TextButton(onClick = {
-                        val toClean = addedInSession
-                        if (toClean.isNotEmpty()) {
-                            scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+
+                        // 附图区：统计环形图整宽清晰呈现，普通照片横向画廊展示
+                        if (images.isNotEmpty()) {
+                            Spacer(Modifier.height(16.dp))
+                            val chartImgs = images.filter { it.startsWith("bill_chart_") }
+                            val photoImgs = images.filterNot { it.startsWith("bill_chart_") }
+
+                            chartImgs.forEach { fn ->
+                                val f = remember(fn) { repo.imageFile(fn) }
+                                val thumb = rememberMemoThumb(f, 1280)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                        .clickable { previewFile = f }
+                                ) {
+                                    if (thumb != null) {
+                                        Image(
+                                            bitmap = thumb,
+                                            contentDescription = "支出占比环形图",
+                                            modifier = Modifier.fillMaxWidth(),
+                                            contentScale = ContentScale.FillWidth
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(8.dp)
+                                            .size(24.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.5f))
+                                            .clickable {
+                                                images = images - fn
+                                                if (fn in addedInSession) {
+                                                    addedInSession = addedInSession - fn
+                                                    scope.launch(Dispatchers.IO) { repo.deleteImageFile(fn) }
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "移除图表",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (photoImgs.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    photoImgs.forEach { fn ->
+                                        val f = remember(fn) { repo.imageFile(fn) }
+                                        val thumb = rememberMemoThumb(f, 520)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(
+                                                    width = if (wide) 200.dp else 156.dp,
+                                                    height = if (wide) 136.dp else 112.dp
+                                                )
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                .clickable { previewFile = f }
+                                        ) {
+                                            if (thumb != null) {
+                                                Image(
+                                                    bitmap = thumb,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    contentScale = ContentScale.Crop
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(6.dp)
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.55f))
+                                                    .clickable {
+                                                        images = images - fn
+                                                        if (fn in addedInSession) {
+                                                            addedInSession = addedInSession - fn
+                                                            scope.launch(Dispatchers.IO) { repo.deleteImageFile(fn) }
+                                                        }
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    Icons.Filled.Close,
+                                                    contentDescription = "移除图片",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    // 便捷补加图片卡片
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .size(
+                                                width = if (wide) 136.dp else 104.dp,
+                                                height = if (wide) 136.dp else 112.dp
+                                            )
+                                            .border(
+                                                width = 1.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant,
+                                                shape = RoundedCornerShape(14.dp)
+                                            )
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable {
+                                                imgPicker.launch(
+                                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                                )
+                                            }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.fillMaxSize(),
+                                            verticalArrangement = Arrangement.Center,
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) {
+                                            Text(
+                                                text = "+",
+                                                fontSize = 26.sp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = "添加图片",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        onDelete()
-                    }) {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+
+                        // 环形图下方的大类明细正文（记账生成备忘录专属结构，同样支持自由编辑）
+                        if (extraContent.isNotEmpty()) {
+                            Spacer(Modifier.height(14.dp))
+                            BasicTextField(
+                                value = extraContent,
+                                onValueChange = { extraContent = it },
+                                textStyle = TextStyle(
+                                    fontSize = if (wide) 16.sp else 15.sp,
+                                    lineHeight = if (wide) 27.sp else 25.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                ),
+                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 160.dp)
+                            )
+                        }
                     }
                 }
-                TextButton(onClick = ::dismissAndCleanup) { Text("取消") }
             }
         }
-    )
+    }
+
+    if (showDeleteConfirm && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("删除这条备忘录？") },
+            text = { Text("删除后内容与附图都会一并移除，无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    closed = true
+                    val toClean = addedInSession
+                    if (toClean.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+                    }
+                    onDelete()
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    previewFile?.let { file ->
+        val full = rememberMemoThumb(file, 1400)
+        Dialog(
+            onDismissRequest = { previewFile = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.88f))
+                    .clickable { previewFile = null },
+                contentAlignment = Alignment.Center
+            ) {
+                if (full != null) {
+                    Image(
+                        bitmap = full,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp)
+                            .clip(RoundedCornerShape(16.dp)),
+                        contentScale = ContentScale.Fit
+                    )
+                }
+            }
+        }
+    }
 }
 
 /** 放在「设置」页里的待办桌面小组件外观设置卡（不打扰记事页主视觉） */
@@ -1386,7 +2058,7 @@ fun TodoWidgetSettingsCard() {
                 color = MaterialTheme.colorScheme.primary
             )
             Text(
-                text = "长按桌面 → 小组件 →「壁纸轮播 · 待办 2×2 / 4×2 / 2×4」，点左边方框打勾沉底，点 + 直接速记。",
+                text = "长按桌面 → 小组件 →「Violet Toolbox · 待办 2×2 / 4×2 / 2×4」，点左边方框打勾沉底，点 + 直接速记。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -23,11 +23,12 @@ data class TodoItem(
     val doneAt: Long = 0L
 )
 
-/** 一条备忘录（支持纯文字或图文混排，图片存私有目录 filesDir/memo_images） */
+/** 一条备忘录（支持纯文字或图文混排，图片存私有目录 filesDir/memo_images；extraContent 为图片下方补充正文，如记账大类明细） */
 data class MemoNote(
     val id: String,
     val title: String,
     val content: String,
+    val extraContent: String = "",
     val pinned: Boolean = false,
     val categoryId: String = "",
     val images: List<String> = emptyList(),
@@ -229,6 +230,7 @@ class MemoRepo private constructor(private val ctx: Context) {
                         id = o.getString("id"),
                         title = o.optString("title", ""),
                         content = o.optString("content", ""),
+                        extraContent = o.optString("extraContent", ""),
                         pinned = o.optBoolean("pinned", false),
                         categoryId = o.optString("categoryId", ""),
                         images = imgs,
@@ -256,6 +258,7 @@ class MemoRepo private constructor(private val ctx: Context) {
                     .put("id", m.id)
                     .put("title", m.title)
                     .put("content", m.content)
+                    .put("extraContent", m.extraContent)
                     .put("pinned", m.pinned)
                     .put("categoryId", m.categoryId)
                     .put("images", imgsArr)
@@ -311,6 +314,26 @@ class MemoRepo private constructor(private val ctx: Context) {
 
     fun deleteImageFile(fileName: String) {
         runCatching { imageFile(fileName).delete() }
+    }
+
+    /** 将生成的统计环形图 Bitmap 保存为高清 PNG 附件 */
+    @Synchronized
+    fun saveChartPng(bmp: android.graphics.Bitmap): String? {
+        val name = "bill_chart_" + UUID.randomUUID().toString().replace("-", "").take(12) + ".png"
+        imgDir.mkdirs()
+        val target = File(imgDir, name)
+        return try {
+            target.outputStream().use { out ->
+                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            }
+            if (target.length() <= 0L) {
+                target.delete()
+                null
+            } else name
+        } catch (t: Throwable) {
+            target.delete()
+            null
+        }
     }
 
     // ---------- 自定义分类 ----------

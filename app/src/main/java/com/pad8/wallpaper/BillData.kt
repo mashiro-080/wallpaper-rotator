@@ -1,0 +1,872 @@
+package com.pad8.wallpaper
+
+import android.content.Context
+import android.util.AtomicFile
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** 账本模型（单笔选多账本时，每个账本独立存一份账单副本，统计完全隔离） */
+data class BillLedger(
+    val id: String,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** 支付种类模型（设置里可自由增删改，按 useCount 自动频率排序） */
+data class BillCategory(
+    val id: String,
+    val name: String,
+    val colorHex: Int,
+    val useCount: Int = 0,
+    val isIncome: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** 单条账单明细：金额以「分（Long）」精确存储，杜绝浮点精度误差 */
+data class BillRecord(
+    val id: String,
+    val ledgerId: String,
+    val type: String = TYPE_EXPENSE, // "expense" | "income"
+    val amountCents: Long,
+    val categoryName: String,
+    val remark: String = "",
+    val merchant: String = "",
+    val channel: String = CHANNEL_MANUAL, // "wechat" | "alipay" | "manual"
+    val timestamp: Long = System.currentTimeMillis()
+) {
+    companion object {
+        const val TYPE_EXPENSE = "expense"
+        const val TYPE_INCOME = "income"
+        const val CHANNEL_WECHAT = "wechat"
+        const val CHANNEL_ALIPAY = "alipay"
+        const val CHANNEL_MANUAL = "manual"
+    }
+}
+
+/** 最近 20 条通知/无障碍捕获诊断日志，方便在小米澎湃 OS 排查新文案 */
+data class BillCaptureLogEntry(
+    val timestamp: Long,
+    val source: String,       // "通知" | "无障碍" | "模拟"
+    val channel: String,      // "wechat" | "alipay"
+    val rawText: String,
+    val amountCents: Long,
+    val merchant: String,
+    val outcome: String
+)
+
+/** 金额格式化工具（分 -> ¥xx.xx） */
+object BillMoney {
+    fun format(cents: Long): String {
+        val neg = cents < 0L
+        val abs = kotlin.math.abs(cents)
+        val yuan = abs / 100L
+        val fen = abs % 100L
+        val body = if (yuan >= 1000L) {
+            String.format(Locale.US, "%,d.%02d", yuan, fen)
+        } else {
+            String.format(Locale.US, "%d.%02d", yuan, fen)
+        }
+        return if (neg) "-¥$body" else "¥$body"
+    }
+
+    fun formatCompact(cents: Long): String {
+        val abs = kotlin.math.abs(cents)
+        val yuan = abs / 100L
+        val fen = abs % 100L
+        val s = if (fen == 0L) {
+            if (yuan >= 1000L) String.format(Locale.US, "%,d", yuan) else "$yuan"
+        } else {
+            if (yuan >= 1000L) String.format(Locale.US, "%,d.%02d", yuan, fen) else String.format(Locale.US, "%d.%02d", yuan, fen)
+        }
+        return if (cents < 0L) "-¥$s" else "¥$s"
+    }
+
+    fun parseToCents(raw: String): Long? {
+        val cleaned = raw.trim().replace(",", "").replace("¥", "").replace("￥", "")
+        if (cleaned.isEmpty()) return null
+        val d = cleaned.toDoubleOrNull() ?: return null
+        if (d <= 0.0 || d > 100_000_000.0) return null
+        return kotlin.math.round(d * 100.0).toLong().takeIf { it > 0L }
+    }
+
+    fun channelLabel(ch: String): String = when (ch) {
+        BillRecord.CHANNEL_WECHAT -> "微信"
+        BillRecord.CHANNEL_ALIPAY -> "支付宝"
+        else -> "手动"
+    }
+}
+
+/** 商户名轻度清洗：去首尾空格、去掉括号内门店后缀（如「瑞幸咖啡(中关村店)」->「瑞幸咖啡」） */
+object MerchantCleaner {
+    private val trailingParens = Regex("\\s*[（(][^()（）]{1,24}[）)]\\s*$")
+    private val multiSpace = Regex("\\s+")
+
+    fun clean(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        var s = raw.trim()
+        // 连续剥离末尾门店括号，避免双层括号残留
+        repeat(2) {
+            val next = s.replace(trailingParens, "").trim()
+            if (next.isNotEmpty()) s = next
+        }
+        s = s.replace(multiSpace, " ").trim()
+        return s.take(36)
+    }
+}
+
+/** 10 秒防重引擎：同渠道 + 同金额在 10 秒内只触发一次，防止通知与无障碍或重复推送记重 */
+object BillDeduplicator {
+    private const val WINDOW_MS = 10_000L
+    private data class Entry(val channel: String, val amountCents: Long, val time: Long)
+    private val recent = ArrayDeque<Entry>()
+
+    @Synchronized
+    fun shouldAccept(channel: String, amountCents: Long, now: Long = System.currentTimeMillis()): Boolean {
+        while (recent.isNotEmpty() && now - recent.first().time > WINDOW_MS) {
+            recent.removeFirst()
+        }
+        val dup = recent.any { it.channel == channel && it.amountCents == amountCents && (now - it.time) <= WINDOW_MS }
+        if (dup) return false
+        recent.addLast(Entry(channel, amountCents, now))
+        return true
+    }
+}
+
+/** 记账仓库：AtomicFile 原子写入 + 内存镜像缓存 + revision 响应式实时同步 */
+class BillRepo private constructor(private val ctx: Context) {
+
+    private val _revision = MutableStateFlow(0L)
+    val revision: StateFlow<Long> = _revision
+
+    private val ledgersFile get() = File(ctx.filesDir, "bill_ledgers.json")
+    private val categoriesFile get() = File(ctx.filesDir, "bill_categories.json")
+    private val recordsFile get() = File(ctx.filesDir, "bill_records.json")
+    private val memoryFile get() = File(ctx.filesDir, "bill_merchant_memory.json")
+
+    private var ledgersCache: List<BillLedger>? = null
+    private var catsCache: List<BillCategory>? = null
+    private var recordsCache: List<BillRecord>? = null
+    private var memoryCache: MutableMap<String, String>? = null
+
+    private val captureLogs = CopyOnWriteArrayList<BillCaptureLogEntry>()
+
+    private fun readJson(f: File): String? = try {
+        val af = AtomicFile(f)
+        if (!f.exists() && !File(f.path + ".bak").exists()) null
+        else String(af.readFully(), Charsets.UTF_8)
+    } catch (t: Throwable) {
+        null
+    }
+
+    private fun writeJson(f: File, text: String) {
+        val af = AtomicFile(f)
+        var out: java.io.FileOutputStream? = null
+        try {
+            out = af.startWrite()
+            out.write(text.toByteArray(Charsets.UTF_8))
+            af.finishWrite(out)
+        } catch (t: Throwable) {
+            if (out != null) af.failWrite(out)
+            AppLog.d(ctx, "bill", "写入 ${f.name} 失败", t)
+        }
+    }
+
+    // ---------- 诊断捕获日志（最近 20 条） ----------
+
+    fun appendCaptureLog(entry: BillCaptureLogEntry) {
+        captureLogs.add(0, entry)
+        while (captureLogs.size > 20) {
+            runCatching { captureLogs.removeAt(captureLogs.size - 1) }
+        }
+        _revision.value += 1L
+    }
+
+    fun getCaptureLogs(): List<BillCaptureLogEntry> = captureLogs.toList()
+
+    fun clearCaptureLogs() {
+        captureLogs.clear()
+        _revision.value += 1L
+    }
+
+    // ---------- 多账本 ----------
+
+    @Synchronized
+    fun loadLedgers(): List<BillLedger> {
+        ledgersCache?.let { return it }
+        val text = readJson(ledgersFile)
+        val loaded = if (text == null) {
+            listOf(BillLedger(id = DEFAULT_LEDGER_ID, name = "日常账本", createdAt = System.currentTimeMillis()))
+        } else {
+            try {
+                val arr = JSONArray(text)
+                val out = ArrayList<BillLedger>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out.add(BillLedger(o.getString("id"), o.getString("name"), o.optLong("createdAt", 0L)))
+                }
+                if (out.isEmpty()) listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本")) else out
+            } catch (t: Throwable) {
+                listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本"))
+            }
+        }
+        ledgersCache = loaded
+        if (text == null) saveLedgersLocked(loaded)
+        return loaded
+    }
+
+    private fun saveLedgersLocked(list: List<BillLedger>) {
+        val arr = JSONArray()
+        list.forEach { l ->
+            arr.put(JSONObject().put("id", l.id).put("name", l.name).put("createdAt", l.createdAt))
+        }
+        writeJson(ledgersFile, arr.toString())
+        ledgersCache = list
+        _revision.value += 1L
+    }
+
+    @Synchronized
+    fun createLedger(name: String): BillLedger {
+        val trimmed = name.trim().ifEmpty { "新账本" }
+        val ledger = BillLedger(
+            id = "lb_" + UUID.randomUUID().toString().replace("-", "").take(10),
+            name = trimmed,
+            createdAt = System.currentTimeMillis()
+        )
+        saveLedgersLocked(loadLedgers() + ledger)
+        return ledger
+    }
+
+    @Synchronized
+    fun renameLedger(id: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val list = loadLedgers()
+        saveLedgersLocked(list.map { if (it.id == id) it.copy(name = trimmed) else it })
+    }
+
+    /** 删除账本及其下账单副本（至少保留 1 个账本） */
+    @Synchronized
+    fun deleteLedger(id: String): Boolean {
+        val list = loadLedgers()
+        if (list.size <= 1) return false
+        val next = list.filterNot { it.id == id }
+        if (next.size == list.size) return false
+        saveLedgersLocked(next)
+        val recs = loadRecords()
+        val remain = recs.filterNot { it.ledgerId == id }
+        if (remain.size != recs.size) saveRecordsLocked(remain)
+        val prefs = BillPrefs(ctx)
+        if (prefs.activeLedgerId == id) prefs.activeLedgerId = next.first().id
+        if (prefs.defaultLedgerId == id) prefs.defaultLedgerId = next.first().id
+        return true
+    }
+
+    // ---------- 支付种类（设置可自由增删改 + 按频率排序） ----------
+
+    @Synchronized
+    fun loadCategories(): List<BillCategory> {
+        catsCache?.let { return it }
+        val text = readJson(categoriesFile)
+        val loaded = if (text == null) {
+            defaultCategories()
+        } else {
+            try {
+                val arr = JSONArray(text)
+                val out = ArrayList<BillCategory>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out.add(
+                        BillCategory(
+                            id = o.getString("id"),
+                            name = o.getString("name"),
+                            colorHex = o.optInt("colorHex", COLOR_PALETTE[i % COLOR_PALETTE.size]),
+                            useCount = o.optInt("useCount", 0),
+                            isIncome = o.optBoolean("isIncome", false),
+                            createdAt = o.optLong("createdAt", 0L)
+                        )
+                    )
+                }
+                out
+            } catch (t: Throwable) {
+                defaultCategories()
+            }
+        }
+        catsCache = loaded
+        if (text == null) saveCategoriesLocked(loaded)
+        return loaded
+    }
+
+    private fun saveCategoriesLocked(list: List<BillCategory>) {
+        val arr = JSONArray()
+        list.forEach { c ->
+            arr.put(
+                JSONObject()
+                    .put("id", c.id)
+                    .put("name", c.name)
+                    .put("colorHex", c.colorHex)
+                    .put("useCount", c.useCount)
+                    .put("isIncome", c.isIncome)
+                    .put("createdAt", c.createdAt)
+            )
+        }
+        writeJson(categoriesFile, arr.toString())
+        catsCache = list
+        _revision.value += 1L
+    }
+
+    /** 按设置决定是否根据使用频率自动降序排前 */
+    @Synchronized
+    fun sortedCategories(isIncome: Boolean, sortByFreq: Boolean): List<BillCategory> {
+        val list = loadCategories().filter { it.isIncome == isIncome }
+        return if (sortByFreq) {
+            list.sortedWith(compareByDescending<BillCategory> { it.useCount }.thenBy { it.createdAt })
+        } else {
+            list.sortedBy { it.createdAt }
+        }
+    }
+
+    @Synchronized
+    fun addCategory(name: String, isIncome: Boolean = false, colorHex: Int? = null): BillCategory {
+        val trimmed = name.trim()
+        val existing = loadCategories().firstOrNull { it.name == trimmed && it.isIncome == isIncome }
+        if (existing != null) return existing
+        val all = loadCategories()
+        val pickColor = colorHex ?: COLOR_PALETTE[all.size % COLOR_PALETTE.size]
+        val created = BillCategory(
+            id = "cat_" + UUID.randomUUID().toString().replace("-", "").take(10),
+            name = trimmed,
+            colorHex = pickColor,
+            useCount = 0,
+            isIncome = isIncome,
+            createdAt = System.currentTimeMillis()
+        )
+        saveCategoriesLocked(all + created)
+        return created
+    }
+
+    @Synchronized
+    fun renameCategory(id: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val all = loadCategories()
+        val old = all.firstOrNull { it.id == id } ?: return
+        if (old.name == trimmed) return
+        saveCategoriesLocked(all.map { if (it.id == id) it.copy(name = trimmed) else it })
+        // 同步更新同类型（支出/收入）的历史账单与商户记忆里的名称，避免跨类型误改
+        val recs = loadRecords()
+        if (recs.any { (it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name }) {
+            saveRecordsLocked(
+                recs.map {
+                    if ((it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name) {
+                        it.copy(categoryName = trimmed)
+                    } else it
+                }
+            )
+        }
+        if (!old.isIncome) {
+            val mem = loadMerchantMemoryLocked()
+            var memChanged = false
+            mem.entries.forEach { e ->
+                if (e.value == old.name) {
+                    e.setValue(trimmed)
+                    memChanged = true
+                }
+            }
+            if (memChanged) saveMerchantMemoryLocked(mem)
+        }
+    }
+
+    @Synchronized
+    fun deleteCategory(id: String) {
+        val all = loadCategories()
+        val next = all.filterNot { it.id == id }
+        if (next.size != all.size) saveCategoriesLocked(next)
+    }
+
+    @Synchronized
+    fun colorForCategory(name: String): Int {
+        loadCategories().firstOrNull { it.name == name }?.let { return it.colorHex }
+        val idx = (name.hashCode() and 0x7FFFFFFF) % COLOR_PALETTE.size
+        return COLOR_PALETTE[idx]
+    }
+
+    private fun incrementCategoryUseLocked(categoryName: String, isIncome: Boolean) {
+        val all = loadCategories()
+        val idx = all.indexOfFirst { it.name == categoryName && it.isIncome == isIncome }
+        if (idx >= 0) {
+            val updated = all.toMutableList()
+            updated[idx] = updated[idx].copy(useCount = updated[idx].useCount + 1)
+            saveCategoriesLocked(updated)
+        }
+    }
+
+    // ---------- 商户分类记忆 ----------
+
+    private fun loadMerchantMemoryLocked(): MutableMap<String, String> {
+        memoryCache?.let { return it }
+        val map = LinkedHashMap<String, String>()
+        val text = readJson(memoryFile)
+        if (text != null) {
+            runCatching {
+                val obj = JSONObject(text)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (k.isNotBlank() && v.isNotBlank()) map[k] = v
+                }
+            }
+        }
+        memoryCache = map
+        return map
+    }
+
+    private fun saveMerchantMemoryLocked(map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        writeJson(memoryFile, obj.toString())
+    }
+
+    @Synchronized
+    fun recallCategoryForMerchant(rawMerchant: String): String? {
+        val key = MerchantCleaner.clean(rawMerchant)
+        if (key.isEmpty()) return null
+        val mem = loadMerchantMemoryLocked()
+        mem[key]?.let { return it }
+        // 模糊前缀回退匹配（至少 2 字且优先匹配最长关键字，避免单字误命中）
+        if (key.length < 2) return null
+        return mem.entries
+            .filter { it.key.length >= 2 && (key.contains(it.key) || it.key.contains(key)) }
+            .maxByOrNull { it.key.length }
+            ?.value
+    }
+
+    @Synchronized
+    fun rememberMerchant(rawMerchant: String, categoryName: String) {
+        val key = MerchantCleaner.clean(rawMerchant)
+        val cat = categoryName.trim()
+        if (key.isEmpty() || cat.isEmpty()) return
+        val mem = loadMerchantMemoryLocked()
+        if (mem[key] != cat) {
+            mem[key] = cat
+            saveMerchantMemoryLocked(mem)
+        }
+    }
+
+    // ---------- 账单记录（多账本各自独立存副本） ----------
+
+    @Synchronized
+    fun loadRecords(): List<BillRecord> {
+        recordsCache?.let { return it }
+        val text = readJson(recordsFile) ?: return emptyList<BillRecord>().also { recordsCache = it }
+        val loaded = try {
+            val arr = JSONArray(text)
+            val out = ArrayList<BillRecord>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    BillRecord(
+                        id = o.getString("id"),
+                        ledgerId = o.optString("ledgerId", DEFAULT_LEDGER_ID),
+                        type = o.optString("type", BillRecord.TYPE_EXPENSE),
+                        amountCents = o.optLong("amountCents", 0L),
+                        categoryName = o.optString("categoryName", "其他"),
+                        remark = o.optString("remark", ""),
+                        merchant = o.optString("merchant", ""),
+                        channel = o.optString("channel", BillRecord.CHANNEL_MANUAL),
+                        timestamp = o.optLong("timestamp", 0L)
+                    )
+                )
+            }
+            out.sortedByDescending { it.timestamp }
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        recordsCache = loaded
+        return loaded
+    }
+
+    private fun saveRecordsLocked(items: List<BillRecord>) {
+        val sorted = items.sortedByDescending { it.timestamp }
+        val arr = JSONArray()
+        sorted.forEach { r ->
+            arr.put(
+                JSONObject()
+                    .put("id", r.id)
+                    .put("ledgerId", r.ledgerId)
+                    .put("type", r.type)
+                    .put("amountCents", r.amountCents)
+                    .put("categoryName", r.categoryName)
+                    .put("remark", r.remark)
+                    .put("merchant", r.merchant)
+                    .put("channel", r.channel)
+                    .put("timestamp", r.timestamp)
+            )
+        }
+        writeJson(recordsFile, arr.toString())
+        recordsCache = sorted
+        _revision.value += 1L
+    }
+
+    /**
+     * 新增账单到选中的一个或多个账本（每个账本独立存一份副本）。
+     * - saveCustomAsPreset=true 且分类不存在于预设库时，自动收录进设置种类库；
+     * - rememberMerchant=true 且商户非空时，自动写入商户分类记忆；
+     * - 仅对本次记账累加 1 次分类使用频率（不因勾选多账本而重复翻倍频率）。
+     */
+    @Synchronized
+    fun addRecordsToLedgers(
+        ledgerIds: Collection<String>,
+        type: String,
+        amountCents: Long,
+        categoryName: String,
+        remark: String,
+        merchant: String,
+        channel: String,
+        timestamp: Long = System.currentTimeMillis(),
+        saveCustomAsPreset: Boolean = false,
+        rememberMerchant: Boolean = true
+    ): List<BillRecord> {
+        val cleanCat = categoryName.trim().ifEmpty { if (type == BillRecord.TYPE_INCOME) "其他收入" else "其他" }
+        val cleanRemark = remark.trim()
+        val cleanMerchant = MerchantCleaner.clean(merchant)
+        val validLedgers = loadLedgers().map { it.id }.toSet()
+        val targetLedgers = ledgerIds.filter { it in validLedgers }.distinct().ifEmpty { listOf(loadLedgers().first().id) }
+        val isIncome = (type == BillRecord.TYPE_INCOME)
+
+        if (saveCustomAsPreset) {
+            addCategory(cleanCat, isIncome = isIncome)
+        }
+        incrementCategoryUseLocked(cleanCat, isIncome = isIncome)
+        if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
+            rememberMerchant(cleanMerchant, cleanCat)
+        }
+
+        val created = targetLedgers.map { lid ->
+            BillRecord(
+                id = "b_" + UUID.randomUUID().toString().replace("-", "").take(12),
+                ledgerId = lid,
+                type = type,
+                amountCents = amountCents,
+                categoryName = cleanCat,
+                remark = cleanRemark,
+                merchant = cleanMerchant,
+                channel = channel,
+                timestamp = timestamp
+            )
+        }
+        saveRecordsLocked(loadRecords() + created)
+        return created
+    }
+
+    @Synchronized
+    fun updateRecord(
+        updated: BillRecord,
+        saveCustomAsPreset: Boolean = false,
+        rememberMerchant: Boolean = true
+    ) {
+        val cleanCat = updated.categoryName.trim().ifEmpty { "其他" }
+        val cleanRemark = updated.remark.trim()
+        val cleanMerchant = MerchantCleaner.clean(updated.merchant)
+        val fixed = updated.copy(
+            categoryName = cleanCat,
+            remark = cleanRemark,
+            merchant = cleanMerchant
+        )
+        val isIncome = (fixed.type == BillRecord.TYPE_INCOME)
+        if (saveCustomAsPreset) addCategory(cleanCat, isIncome = isIncome)
+        if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
+            rememberMerchant(cleanMerchant, cleanCat)
+        }
+        val all = loadRecords()
+        if (all.none { it.id == fixed.id }) return
+        saveRecordsLocked(all.map { if (it.id == fixed.id) fixed else it })
+    }
+
+    @Synchronized
+    fun deleteRecord(id: String) {
+        val all = loadRecords()
+        val next = all.filterNot { it.id == id }
+        if (next.size != all.size) saveRecordsLocked(next)
+    }
+
+    /** 取某大类下历史最高频的 5 个非空细化备注（用于浮窗一键填一字不差的原文，精准聚合） */
+    @Synchronized
+    fun topRemarksForCategory(categoryName: String, limit: Int = 5): List<String> {
+        val counts = LinkedHashMap<String, Int>()
+        loadRecords().forEach { r ->
+            if (r.categoryName == categoryName && r.remark.isNotBlank()) {
+                val key = r.remark.trim()
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts.entries
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { it.key }
+    }
+
+    // ---------- JSON 备份导出与导入（手机 <-> 小米平板 8 离线同步 & 防丢账） ----------
+
+    @Synchronized
+    fun exportBackupJson(): String {
+        val root = JSONObject()
+        root.put("version", 1)
+        root.put("exportedAt", System.currentTimeMillis())
+
+        val lArr = JSONArray()
+        loadLedgers().forEach { l ->
+            lArr.put(JSONObject().put("id", l.id).put("name", l.name).put("createdAt", l.createdAt))
+        }
+        root.put("ledgers", lArr)
+
+        val cArr = JSONArray()
+        loadCategories().forEach { c ->
+            cArr.put(
+                JSONObject()
+                    .put("id", c.id)
+                    .put("name", c.name)
+                    .put("colorHex", c.colorHex)
+                    .put("useCount", c.useCount)
+                    .put("isIncome", c.isIncome)
+                    .put("createdAt", c.createdAt)
+            )
+        }
+        root.put("categories", cArr)
+
+        val rArr = JSONArray()
+        loadRecords().forEach { r ->
+            rArr.put(
+                JSONObject()
+                    .put("id", r.id)
+                    .put("ledgerId", r.ledgerId)
+                    .put("type", r.type)
+                    .put("amountCents", r.amountCents)
+                    .put("categoryName", r.categoryName)
+                    .put("remark", r.remark)
+                    .put("merchant", r.merchant)
+                    .put("channel", r.channel)
+                    .put("timestamp", r.timestamp)
+            )
+        }
+        root.put("records", rArr)
+
+        val mObj = JSONObject()
+        loadMerchantMemoryLocked().forEach { (k, v) -> mObj.put(k, v) }
+        root.put("merchantMemory", mObj)
+        return root.toString(2)
+    }
+
+    /** 合并导入 JSON 备份（按 ID 去重合并，不破坏现有未冲突数据） */
+    @Synchronized
+    fun importBackupJson(json: String): Pair<Boolean, String> {
+        return try {
+            val root = JSONObject(json)
+            var addedRecs = 0
+
+            val lArr = root.optJSONArray("ledgers")
+            if (lArr != null && lArr.length() > 0) {
+                val cur = loadLedgers().associateBy { it.id }.toMutableMap()
+                for (i in 0 until lArr.length()) {
+                    val o = lArr.getJSONObject(i)
+                    val id = o.getString("id")
+                    if (id !in cur) {
+                        cur[id] = BillLedger(id, o.getString("name"), o.optLong("createdAt", 0L))
+                    }
+                }
+                saveLedgersLocked(cur.values.toList())
+            }
+
+            val cArr = root.optJSONArray("categories")
+            if (cArr != null && cArr.length() > 0) {
+                val cur = loadCategories().toMutableList()
+                val existingKey = cur.map { "${it.name}|${it.isIncome}" }.toHashSet()
+                for (i in 0 until cArr.length()) {
+                    val o = cArr.getJSONObject(i)
+                    val name = o.getString("name")
+                    val isInc = o.optBoolean("isIncome", false)
+                    val key = "$name|$isInc"
+                    if (key !in existingKey) {
+                        cur.add(
+                            BillCategory(
+                                id = o.optString("id", "cat_${UUID.randomUUID().toString().take(8)}"),
+                                name = name,
+                                colorHex = o.optInt("colorHex", COLOR_PALETTE[cur.size % COLOR_PALETTE.size]),
+                                useCount = o.optInt("useCount", 0),
+                                isIncome = isInc,
+                                createdAt = o.optLong("createdAt", 0L)
+                            )
+                        )
+                        existingKey.add(key)
+                    }
+                }
+                saveCategoriesLocked(cur)
+            }
+
+            val rArr = root.optJSONArray("records")
+            if (rArr != null) {
+                val cur = loadRecords().toMutableList()
+                val existingIds = cur.map { it.id }.toHashSet()
+                val validLedgerIds = loadLedgers().map { it.id }.toHashSet()
+                val fallbackLedgerId = loadLedgers().firstOrNull()?.id ?: DEFAULT_LEDGER_ID
+                for (i in 0 until rArr.length()) {
+                    val o = rArr.getJSONObject(i)
+                    val id = o.getString("id")
+                    val amt = o.optLong("amountCents", 0L)
+                    if (id !in existingIds && amt > 0L) {
+                        val rawLid = o.optString("ledgerId", fallbackLedgerId)
+                        val safeLid = if (rawLid in validLedgerIds) rawLid else fallbackLedgerId
+                        cur.add(
+                            BillRecord(
+                                id = id,
+                                ledgerId = safeLid,
+                                type = o.optString("type", BillRecord.TYPE_EXPENSE),
+                                amountCents = amt,
+                                categoryName = o.optString("categoryName", "其他"),
+                                remark = o.optString("remark", ""),
+                                merchant = o.optString("merchant", ""),
+                                channel = o.optString("channel", BillRecord.CHANNEL_MANUAL),
+                                timestamp = o.optLong("timestamp", 0L)
+                            )
+                        )
+                        existingIds.add(id)
+                        addedRecs++
+                    }
+                }
+                saveRecordsLocked(cur)
+            }
+
+            val mObj = root.optJSONObject("merchantMemory")
+            if (mObj != null) {
+                val mem = loadMerchantMemoryLocked()
+                val keys = mObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = mObj.optString(k, "")
+                    if (k.isNotBlank() && v.isNotBlank() && k !in mem) mem[k] = v
+                }
+                saveMerchantMemoryLocked(mem)
+            }
+            true to "导入成功：新增 $addedRecs 条账单记录"
+        } catch (t: Throwable) {
+            false to "导入失败：文件格式不正确"
+        }
+    }
+
+    companion object {
+        const val DEFAULT_LEDGER_ID = "default"
+
+        val COLOR_PALETTE = intArrayOf(
+            0xFF7C5CC9.toInt(), // 淡紫（餐饮）
+            0xFFF09D38.toInt(), // 暖橙（饮品）
+            0xFF3B9BE8.toInt(), // 晴蓝（交通）
+            0xFFEC6B8B.toInt(), // 珊瑚粉（购物）
+            0xFF2EB88A.toInt(), // 青绿（日用）
+            0xFF9B6BE6.toInt(), // 紫罗兰（娱乐）
+            0xFFE05252.toInt(), // 柔红（医疗）
+            0xFF8C86A4.toInt(), // 雾灰紫（其他）
+            0xFF4F8FF0.toInt(),
+            0xFFD97706.toInt(),
+            0xFF14B8A6.toInt(),
+            0xFFE879F9.toInt()
+        )
+
+        private fun defaultCategories(): List<BillCategory> {
+            val base = System.currentTimeMillis()
+            val expenseNames = listOf("餐饮", "饮品", "交通", "购物", "日用", "娱乐", "医疗", "其他")
+            val incomeNames = listOf("工资", "红包", "报销", "其他收入")
+            val out = ArrayList<BillCategory>()
+            expenseNames.forEachIndexed { idx, name ->
+                out.add(
+                    BillCategory(
+                        id = "def_exp_$idx",
+                        name = name,
+                        colorHex = COLOR_PALETTE[idx % COLOR_PALETTE.size],
+                        useCount = 0,
+                        isIncome = false,
+                        createdAt = base + idx
+                    )
+                )
+            }
+            incomeNames.forEachIndexed { idx, name ->
+                out.add(
+                    BillCategory(
+                        id = "def_inc_$idx",
+                        name = name,
+                        colorHex = COLOR_PALETTE[(idx + 4) % COLOR_PALETTE.size],
+                        useCount = 0,
+                        isIncome = true,
+                        createdAt = base + 100 + idx
+                    )
+                )
+            }
+            return out
+        }
+
+        @Volatile
+        private var inst: BillRepo? = null
+
+        fun get(ctx: Context): BillRepo = inst ?: synchronized(this) {
+            inst ?: BillRepo(ctx.applicationContext).also { inst = it }
+        }
+    }
+}
+
+/** 记账设置项（自动捕获开关、频率排序、倒计时、固定默认账本复位开关等） */
+class BillPrefs(ctx: Context) {
+    private val sp = ctx.applicationContext.getSharedPreferences("bizhi_billing_prefs", Context.MODE_PRIVATE)
+
+    var autoCaptureEnabled: Boolean
+        get() = sp.getBoolean("autoCaptureEnabled", true)
+        set(v) { sp.edit().putBoolean("autoCaptureEnabled", v).apply() }
+
+    /** 可选无障碍精准增强开关 */
+    var a11yEnabled: Boolean
+        get() = sp.getBoolean("a11yEnabled", false)
+        set(v) { sp.edit().putBoolean("a11yEnabled", v).apply() }
+
+    /** 按历史使用频率自动给支付种类排序 */
+    var sortByFrequency: Boolean
+        get() = sp.getBoolean("sortByFrequency", true)
+        set(v) { sp.edit().putBoolean("sortByFrequency", v).apply() }
+
+    /** 自填新种类时默认是否勾选「存为常用预览种类」 */
+    var defaultSaveCustomPreset: Boolean
+        get() = sp.getBoolean("defaultSaveCustomPreset", true)
+        set(v) { sp.edit().putBoolean("defaultSaveCustomPreset", v).apply() }
+
+    /** 模式 A 悬浮确认卡自动兜底倒计时秒数（0=关闭自动入账，默认 8 秒） */
+    var autoConfirmSeconds: Int
+        get() = sp.getInt("autoConfirmSeconds", 8).coerceIn(0, 30)
+        set(v) { sp.edit().putInt("autoConfirmSeconds", v.coerceIn(0, 30)).apply() }
+
+    /** 统计栏是否显示「总收入 / 结余」（可选） */
+    var showIncomeInStats: Boolean
+        get() = sp.getBoolean("showIncomeInStats", true)
+        set(v) { sp.edit().putBoolean("showIncomeInStats", v).apply() }
+
+    /** 当前记账页选中的账本 ID */
+    var activeLedgerId: String
+        get() = sp.getString("activeLedgerId", BillRepo.DEFAULT_LEDGER_ID) ?: BillRepo.DEFAULT_LEDGER_ID
+        set(v) { sp.edit().putString("activeLedgerId", v).apply() }
+
+    /** 固定默认账本 ID（弹窗默认勾选此账本） */
+    var defaultLedgerId: String
+        get() = sp.getString("defaultLedgerId", BillRepo.DEFAULT_LEDGER_ID) ?: BillRepo.DEFAULT_LEDGER_ID
+        set(v) { sp.edit().putString("defaultLedgerId", v).apply() }
+
+    /** 每次付款弹窗自动复位为仅勾选「固定默认账本」（可开关；关闭则沿用上次勾选的账本组合） */
+    var resetLedgerAfterConfirm: Boolean
+        get() = sp.getBoolean("resetLedgerAfterConfirm", true)
+        set(v) { sp.edit().putBoolean("resetLedgerAfterConfirm", v).apply() }
+
+    var lastSelectedLedgerIds: Set<String>
+        get() = sp.getStringSet("lastSelectedLedgerIds", setOf(defaultLedgerId)) ?: setOf(defaultLedgerId)
+        set(v) { sp.edit().putStringSet("lastSelectedLedgerIds", v.toSet()).apply() }
+}

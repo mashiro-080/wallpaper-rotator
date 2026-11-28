@@ -349,4 +349,25 @@ class Prefs(ctx: Context) {
         set(v) {
             sp.edit().putString("autoAccent", v).apply()
         }
+
+    /** 启动方式：hub=每次显示起始选择页 / last=记住上次停留模块 / fixed=固定直达指定模块 */
+    var launchMode: String
+        get() = sp.getString("launchMode", "hub") ?: "hub"
+        set(v) {
+            sp.edit().putString("launchMode", v).apply()
+        }
+
+    /** 启动方式为 fixed 时的目标模块（0=壁纸, 1=记事, 2=记账, 3=设置） */
+    var launchFixedPage: Int
+        get() = sp.getInt("launchFixedPage", 0).coerceIn(0, 3)
+        set(v) {
+            sp.edit().putInt("launchFixedPage", v.coerceIn(0, 3)).apply()
+        }
+
+    /** 最近一次停留的模块（供 launchMode=last 使用） */
+    var lastVisitedPage: Int
+        get() = sp.getInt("lastVisitedPage", 0).coerceIn(0, 3)
+        set(v) {
+            sp.edit().putInt("lastVisitedPage", v.coerceIn(0, 3)).apply()
+        }
 }

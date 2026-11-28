@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:allowBackup="true"
@@ -119,6 +120,42 @@
             android:taskAffinity=""
             android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
+
+        <!-- 微信/支付宝付款后弹出的模式 A 独立记账确认卡片（空任务栈，不拉起主 App） -->
+        <activity
+            android:name=".BillQuickConfirmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <!-- 微信/支付宝支出通知监听服务（主力自动记账） -->
+        <service
+            android:name=".BillNotificationListener"
+            android:exported="true"
+            android:label="@string/bill_notif_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 可选无障碍精准识别服务（仅监听微信/支付宝支付成功页） -->
+        <service
+            android:name=".BillAccessibilityService"
+            android:exported="true"
+            android:label="@string/bill_a11y_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/bill_accessibility_config" />
+        </service>
 
         <!-- 设备空闲（灭屏）时才执行的切换任务 -->
         <service
