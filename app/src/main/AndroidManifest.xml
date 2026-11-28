@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="true"
@@ -57,6 +58,67 @@
         <receiver
             android:name=".WidgetActionReceiver"
             android:exported="false" />
+
+        <!-- 桌面待办小组件：保留 2x2 / 4x2 / 2x4 三个比例 -->
+        <receiver
+            android:name=".TodoWidgetSmallProvider"
+            android:exported="true"
+            android:label="@string/widget_label_todo_2x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_todo_2x2" />
+        </receiver>
+
+        <receiver
+            android:name=".TodoWidgetWideProvider"
+            android:exported="true"
+            android:label="@string/widget_label_todo_4x2">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_todo_4x2" />
+        </receiver>
+
+        <receiver
+            android:name=".TodoWidget2x4Provider"
+            android:exported="true"
+            android:label="@string/widget_label_todo_2x4">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_todo_2x4" />
+        </receiver>
+
+        <service
+            android:name=".TodoWidgetService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
+
+        <receiver
+            android:name=".TodoWidgetActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".TodoReminderReceiver"
+            android:exported="false" />
+
+        <!-- 桌面点 + 弹出的极简速记浮窗：独立任务栈且不进最近任务，不会把主 App 带进后台 -->
+        <activity
+            android:name=".QuickAddTodoActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
+            android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
 
         <!-- 设备空闲（灭屏）时才执行的切换任务 -->
         <service

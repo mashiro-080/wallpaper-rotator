@@ -264,7 +264,12 @@ object WallpaperSetter {
         var sample = 1
         while (maxOf(regionW, regionH) / (sample * 2) >= maxOf(targetW, targetH)) sample *= 2
 
-        val decoder = BitmapRegionDecoder.newInstance(file.absolutePath, false) ?: return null
+        val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            BitmapRegionDecoder.newInstance(file.absolutePath)
+        } else {
+            @Suppress("DEPRECATION")
+            BitmapRegionDecoder.newInstance(file.absolutePath, false)
+        } ?: return null
         val region = try {
             decoder.decodeRegion(
                 Rect(left, top, left + regionW, top + regionH),
@@ -407,6 +412,7 @@ object Switcher {
         AppLog.d(ctx, "switch", "结果：" + msg)
         Scheduler.afterSwitch(ctx)
         WidgetCore.scheduleRefresh(ctx)
+        if (ok) TodoWidgetCore.onWallpaperChanged(ctx)
         return ok to msg
     }
 
@@ -442,6 +448,7 @@ object Switcher {
         AppLog.d(ctx, "switch", "结果：" + result.second)
         Scheduler.afterSwitch(ctx)
         WidgetCore.scheduleRefresh(ctx)
+        if (result.first) TodoWidgetCore.onWallpaperChanged(ctx)
         return result
     }
 }
@@ -482,6 +489,8 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 runBlocking { Scheduler.ensure(ctx) }
                 WidgetCore.refreshAll(ctx)
+                TodoReminder.rescheduleAll(ctx)
+                runCatching { TodoWidgetCore.executor.submit { TodoWidgetCore.refreshAll(ctx) }.get() }
             } catch (t: Throwable) {
                 AppLog.d(ctx, "boot", "重排失败", t)
             } finally {

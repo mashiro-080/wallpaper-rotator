@@ -1,0 +1,1533 @@
+package com.pad8.wallpaper
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.LruCache
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+/** 与现有实心导航图标（Home / List / Settings）同体量的实心折角记事本图标 */
+val MemoNavIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "MemoNavIcon",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            // 实心折角纸张外框 + 内部两条镂空横线（even-odd 规则在 Material 矢量中直接用反向路径或简单折角实心）
+            moveTo(14f, 2f)
+            lineTo(6f, 2f)
+            curveTo(4.9f, 2f, 4f, 2.9f, 4f, 4f)
+            lineTo(4f, 20f)
+            curveTo(4f, 21.1f, 4.9f, 22f, 6f, 22f)
+            lineTo(18f, 22f)
+            curveTo(19.1f, 22f, 20f, 21.1f, 20f, 20f)
+            lineTo(20f, 8f)
+            lineTo(14f, 2f)
+            close()
+            // 镂空横线 1（逆时针）
+            moveTo(16f, 14f)
+            lineTo(8f, 14f)
+            lineTo(8f, 12f)
+            lineTo(16f, 12f)
+            lineTo(16f, 14f)
+            close()
+            // 镂空横线 2
+            moveTo(13f, 18f)
+            lineTo(8f, 18f)
+            lineTo(8f, 16f)
+            lineTo(13f, 16f)
+            lineTo(13f, 18f)
+            close()
+            // 右上折角亮部
+            moveTo(13f, 9f)
+            lineTo(13f, 3.5f)
+            lineTo(18.5f, 9f)
+            lineTo(13f, 9f)
+            close()
+        }
+    }.build()
+}
+
+private val PRIO_HIGH = Color(0xFFEF4444)
+private val PRIO_MID = Color(0xFFF59E0B)
+private val PRIO_LOW = Color(0xFF10B981)
+
+@Composable
+private fun memoChipColors() = FilterChipDefaults.filterChipColors(
+    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+)
+
+private val memoTimeFmt = ThreadLocal.withInitial { SimpleDateFormat("M月d日 HH:mm", Locale.CHINA) }
+
+private fun formatMemoTime(ms: Long): String {
+    if (ms <= 0L) return ""
+    return memoTimeFmt.get()?.format(Date(ms)) ?: ""
+}
+
+private object MemoThumbCache {
+    val cache = object : LruCache<String, ImageBitmap>(
+        (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(8 * 1024, 24 * 1024)
+    ) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.asAndroidBitmap().byteCount / 1024).coerceAtLeast(1)
+    }
+}
+
+@Composable
+private fun rememberMemoThumb(file: File, maxPx: Int = 420): ImageBitmap? {
+    val key = file.path + "|" + file.length() + "|" + maxPx
+    MemoThumbCache.cache.get(key)?.let { return it }
+    val bmp by produceState<ImageBitmap?>(initialValue = null, key) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.path, bounds)
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxPx) sample *= 2
+                BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    if (bmp != null) MemoThumbCache.cache.put(key, bmp)
+    return bmp
+}
+
+/** 记事页状态控制器：供 AppScreen 的 FAB 联动当前子页（待办 / 备忘录） */
+class MemoPageActions {
+    var onFabClick: () -> Unit = {}
+    var activeSubTab by mutableStateOf(0) // 0=待办, 1=备忘录
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun MemoPage(
+    wide: Boolean,
+    phone: Boolean,
+    actions: MemoPageActions,
+    onShowMessage: (String) -> Unit
+) {
+    val ctx = LocalContext.current.applicationContext
+    val repo = remember { MemoRepo.get(ctx) }
+    val scope = rememberCoroutineScope()
+
+    var todos by remember { mutableStateOf<List<TodoItem>>(emptyList()) }
+    var memos by remember { mutableStateOf<List<MemoNote>>(emptyList()) }
+    var categories by remember { mutableStateOf<List<MemoCategory>>(emptyList()) }
+    var selectedCategory by remember { mutableStateOf("") } // "" = 全部
+
+    var editingTodo by remember { mutableStateOf<TodoItem?>(null) }
+    var showNewTodo by remember { mutableStateOf(false) }
+    var editingMemo by remember { mutableStateOf<MemoNote?>(null) }
+    var showNewMemo by remember { mutableStateOf(false) }
+    var showNewCategory by remember { mutableStateOf(false) }
+    var pendingDeleteCat by remember { mutableStateOf<MemoCategory?>(null) }
+    var previewImage by remember { mutableStateOf<File?>(null) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* 授权结果不影响保存待办 */ }
+
+    fun maybeRequestNotifPerm() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    suspend fun reloadAll() {
+        val (t, m, c) = withContext(Dispatchers.IO) {
+            Triple(repo.loadTodos(), repo.loadMemos(), repo.loadCategories())
+        }
+        todos = t
+        memos = m
+        categories = c
+    }
+
+    val rev by repo.revision.collectAsState()
+    LaunchedEffect(rev) {
+        reloadAll()
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { reloadAll() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 绑定外部 FAB 点击
+    actions.onFabClick = {
+        if (actions.activeSubTab == 0) showNewTodo = true else showNewMemo = true
+    }
+
+    val categoryNames = remember(categories) {
+        categories.associate { it.id to it.name }
+    }
+    val visibleTodos = remember(todos, selectedCategory) {
+        if (selectedCategory.isEmpty()) todos else todos.filter { it.categoryId == selectedCategory }
+    }
+    val visibleMemos = remember(memos, selectedCategory) {
+        if (selectedCategory.isEmpty()) memos else memos.filter { it.categoryId == selectedCategory }
+    }
+    val undoneTodos = remember(visibleTodos) { visibleTodos.filterNot { it.done } }
+    val doneTodos = remember(visibleTodos) { visibleTodos.filter { it.done } }
+    val nextDue = remember(undoneTodos) {
+        val now = System.currentTimeMillis()
+        undoneTodos.map { it.dueAt }.filter { it > now }.minOrNull() ?: 0L
+    }
+
+    fun toggleTodo(item: TodoItem) {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val updated = repo.toggleTodo(item.id)
+                if (updated != null) {
+                    if (updated.done) TodoReminder.cancel(ctx, updated.id)
+                    else TodoReminder.schedule(ctx, updated)
+                }
+                TodoWidgetCore.scheduleFastRefresh(ctx)
+            }
+        }
+    }
+
+    fun clearDoneTodos() {
+        scope.launch {
+            val n = withContext(Dispatchers.IO) {
+                val removed = repo.clearCompletedTodos()
+                TodoWidgetCore.scheduleFastRefresh(ctx)
+                removed
+            }
+            if (n > 0) onShowMessage("已清理 $n 条已完成待办")
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        // 顶部标题与状态卡（严格沿用 WallpapersPage 节奏，去掉小组件按钮）
+        Column(Modifier.padding(horizontal = 20.dp)) {
+            Spacer(Modifier.height(if (wide) 16.dp else 10.dp))
+            Text(
+                text = "记事",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "待办自动同步桌面小组件 · 支持图文备忘",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(14.dp))
+
+            // 同款 primaryContainer 淡色摘要卡（完全跟随总主题色切换）
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = if (phone) 14.dp else 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = when {
+                            undoneTodos.isNotEmpty() -> "今日待办 · ${undoneTodos.size} 项未完成"
+                            doneTodos.isNotEmpty() -> "全部待办已完成"
+                            else -> "还没有待办事项"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = buildString {
+                            append("已完成 ${doneTodos.size} 项")
+                            if (nextDue > 0L) append(" · 下次提醒 ${formatMemoTime(nextDue)}")
+                            else if (memos.isNotEmpty()) append(" · 备忘录 ${memos.size} 条")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // 标签栏：默认只留「待办」「备忘录」+ 自建分类 + 仅含「+」的 AssistChip
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = actions.activeSubTab == 0 && selectedCategory.isEmpty(),
+                    onClick = {
+                        actions.activeSubTab = 0
+                        selectedCategory = ""
+                    },
+                    label = { Text("待办 ${todos.size}") },
+                    colors = memoChipColors()
+                )
+                FilterChip(
+                    selected = actions.activeSubTab == 1 && selectedCategory.isEmpty(),
+                    onClick = {
+                        actions.activeSubTab = 1
+                        selectedCategory = ""
+                    },
+                    label = { Text("备忘录 ${memos.size}") },
+                    colors = memoChipColors()
+                )
+                categories.forEach { cat ->
+                    val sel = selectedCategory == cat.id
+                    // 使用单一 Surface + combinedClickable，避免 FilterChip 内部点击吞掉长按删除手势
+                    Surface(
+                        color = if (sel) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable(
+                                onClick = { selectedCategory = if (sel) "" else cat.id },
+                                onLongClick = { pendingDeleteCat = cat }
+                            )
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = cat.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (sel) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                AssistChip(
+                    onClick = { showNewCategory = true },
+                    label = { Text("+", fontWeight = FontWeight.SemiBold) }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // 主体区域：平板横屏双栏（待办时左待办右置顶备忘；备忘时网格），竖屏与手机单栏
+        if (wide && actions.activeSubTab == 0) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                TodoListContainer(
+                    modifier = Modifier
+                        .weight(0.57f)
+                        .fillMaxHeight(),
+                    undone = undoneTodos,
+                    done = doneTodos,
+                    categoryNames = categoryNames,
+                    onToggle = ::toggleTodo,
+                    onEdit = { editingTodo = it },
+                    onClearDone = ::clearDoneTodos
+                )
+                // 右栏：置顶与最近备忘速览
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(0.43f)
+                        .fillMaxHeight()
+                        .padding(bottom = 16.dp)
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "置顶备忘录",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { showNewMemo = true }) {
+                                Text("写备忘")
+                            }
+                        }
+                        if (visibleMemos.isEmpty()) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "暂无备忘录",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                contentPadding = PaddingValues(bottom = 76.dp)
+                            ) {
+                                items(visibleMemos, key = { it.id }) { note ->
+                                    MemoCard(
+                                        note = note,
+                                        repo = repo,
+                                        categoryName = categoryNames[note.categoryId],
+                                        onClick = { editingMemo = note },
+                                        onImageClick = { previewImage = it }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (actions.activeSubTab == 0) {
+            TodoListContainer(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+                undone = undoneTodos,
+                done = doneTodos,
+                categoryNames = categoryNames,
+                onToggle = ::toggleTodo,
+                onEdit = { editingTodo = it },
+                onClearDone = ::clearDoneTodos
+            )
+        } else {
+            // 备忘录子页（横屏 3 列 / 竖屏 2 列 / 手机 1 列）
+            if (visibleMemos.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("还没有备忘录", style = MaterialTheme.typography.titleLarge)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "点右下角按钮写一条文字或图文备忘",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                val cols = when {
+                    wide -> 3
+                    phone -> 1
+                    else -> 2
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(cols),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 96.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(visibleMemos, key = { it.id }) { note ->
+                        MemoCard(
+                            note = note,
+                            repo = repo,
+                            categoryName = categoryNames[note.categoryId],
+                            onClick = { editingMemo = note },
+                            onImageClick = { previewImage = it }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- 弹窗 ----------
+
+    if (showNewTodo || editingTodo != null) {
+        TodoEditorDialog(
+            initial = editingTodo,
+            categories = categories,
+            defaultCategoryId = selectedCategory,
+            onDismiss = {
+                showNewTodo = false
+                editingTodo = null
+            },
+            onSave = { title, priority, pinned, catId, dueAt ->
+                if (dueAt > 0L) maybeRequestNotifPerm()
+                val old = editingTodo
+                showNewTodo = false
+                editingTodo = null
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        val saved = if (old == null) {
+                            repo.addTodo(title, priority, pinned, catId, dueAt)
+                        } else {
+                            val u = old.copy(
+                                title = title.trim(),
+                                priority = priority,
+                                pinned = pinned,
+                                categoryId = catId,
+                                dueAt = dueAt
+                            )
+                            repo.updateTodo(u)
+                            u
+                        }
+                        if (saved.dueAt > 0L && !saved.done) TodoReminder.schedule(ctx, saved)
+                        else TodoReminder.cancel(ctx, saved.id)
+                        TodoWidgetCore.scheduleFastRefresh(ctx)
+                    }
+                }
+            },
+            onDelete = editingTodo?.let { target ->
+                {
+                    editingTodo = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            TodoReminder.cancel(ctx, target.id)
+                            repo.deleteTodo(target.id)
+                            TodoWidgetCore.scheduleFastRefresh(ctx)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    if (showNewMemo || editingMemo != null) {
+        MemoEditorDialog(
+            initial = editingMemo,
+            repo = repo,
+            categories = categories,
+            defaultCategoryId = selectedCategory,
+            onDismiss = {
+                showNewMemo = false
+                editingMemo = null
+            },
+            onSave = { note ->
+                showNewMemo = false
+                editingMemo = null
+                scope.launch {
+                    withContext(Dispatchers.IO) { repo.upsertMemo(note) }
+                }
+            },
+            onDelete = editingMemo?.let { target ->
+                {
+                    editingMemo = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { repo.deleteMemo(target.id) }
+                    }
+                }
+            }
+        )
+    }
+
+    if (showNewCategory) {
+        var catName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewCategory = false },
+            title = { Text("新建分类") },
+            text = {
+                OutlinedTextField(
+                    value = catName,
+                    onValueChange = { catName = it },
+                    singleLine = true,
+                    label = { Text("分类名称") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = catName.isNotBlank(),
+                    onClick = {
+                        val name = catName.trim()
+                        showNewCategory = false
+                        scope.launch {
+                            withContext(Dispatchers.IO) { repo.createCategory(name) }
+                        }
+                    }
+                ) { Text("添加") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewCategory = false }) { Text("取消") }
+            }
+        )
+    }
+
+    pendingDeleteCat?.let { cat ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteCat = null },
+            title = { Text("删除分类「${cat.name}」？") },
+            text = { Text("不会删除里面的待办和备忘录，只会取消分类标记。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteCat = null
+                    if (selectedCategory == cat.id) selectedCategory = ""
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            repo.deleteCategory(cat.id)
+                            val wp = TodoWidgetPrefs(ctx)
+                            if (wp.categoryId == cat.id) wp.categoryId = ""
+                            TodoWidgetCore.scheduleRefresh(ctx)
+                        }
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteCat = null }) { Text("取消") }
+            }
+        )
+    }
+
+    previewImage?.let { file ->
+        val full = rememberMemoThumb(file, 1400)
+        Dialog(
+            onDismissRequest = { previewImage = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.85f))
+                    .clickable { previewImage = null },
+                contentAlignment = Alignment.Center
+            ) {
+                if (full != null) {
+                    Image(
+                        bitmap = full,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp)
+                            .clip(RoundedCornerShape(16.dp)),
+                        contentScale = ContentScale.Fit
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TodoListContainer(
+    modifier: Modifier,
+    undone: List<TodoItem>,
+    done: List<TodoItem>,
+    categoryNames: Map<String, String>,
+    onToggle: (TodoItem) -> Unit,
+    onEdit: (TodoItem) -> Unit,
+    onClearDone: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(22.dp),
+        modifier = modifier.padding(bottom = 16.dp)
+    ) {
+        if (undone.isEmpty() && done.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("还没有待办事项", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "点右下角添加一条，也可以在桌面小组件直接速记",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 90.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "待办清单（未完成 ${undone.size}）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (done.isNotEmpty()) {
+                            Text(
+                                text = "清理已完成",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onClearDone() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                items(undone, key = { it.id }) { item ->
+                    TodoRowCard(
+                        item = item,
+                        categoryName = categoryNames[item.categoryId],
+                        onToggle = { onToggle(item) },
+                        onClick = { onEdit(item) },
+                        modifier = Modifier.animateItem()
+                    )
+                }
+                if (done.isNotEmpty()) {
+                    item(key = "__done_header__") {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "已完成 · 自动沉底（${done.size}）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                    items(done, key = { it.id }) { item ->
+                        TodoRowCard(
+                            item = item,
+                            categoryName = categoryNames[item.categoryId],
+                            onToggle = { onToggle(item) },
+                            onClick = { onEdit(item) },
+                            modifier = Modifier.animateItem()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TodoRowCard(
+    item: TodoItem,
+    categoryName: String?,
+    onToggle: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val prioColor = when (item.priority) {
+        3 -> PRIO_HIGH
+        2 -> PRIO_MID
+        1 -> PRIO_LOW
+        else -> MaterialTheme.colorScheme.outline
+    }
+    Surface(
+        color = if (item.done) MaterialTheme.colorScheme.surfaceContainerLow
+        else MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onClick() }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 左侧小方框：点击直接打勾/取消并沉底
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(if (item.done) MaterialTheme.colorScheme.primary else Color.Transparent)
+                    .border(
+                        width = if (item.done) 0.dp else 2.dp,
+                        color = if (item.done) Color.Transparent else prioColor,
+                        shape = RoundedCornerShape(7.dp)
+                    )
+                    .clickable { onToggle() },
+                contentAlignment = Alignment.Center
+            ) {
+                if (item.done) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "已完成",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (item.done) FontWeight.Normal else FontWeight.Medium,
+                        color = if (item.done) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                        else MaterialTheme.colorScheme.onSurface,
+                        textDecoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (item.pinned && !item.done) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "置顶",
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+                val meta = buildList {
+                    when (item.priority) {
+                        3 -> add("高优先级")
+                        2 -> add("中优先级")
+                        1 -> add("低优先级")
+                    }
+                    if (!categoryName.isNullOrEmpty()) add(categoryName)
+                    if (item.dueAt > 0L && !item.done) add("${formatMemoTime(item.dueAt)} 提醒")
+                }.joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (item.done) 0.55f else 0.85f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoCard(
+    note: MemoNote,
+    repo: MemoRepo,
+    categoryName: String?,
+    onClick: () -> Unit,
+    onImageClick: (File) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable { onClick() }
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (note.pinned) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "置顶",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(
+                    text = note.title.ifBlank { "无标题备忘" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (note.content.isNotBlank()) {
+                Text(
+                    text = note.content,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (note.images.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    note.images.take(4).forEach { fn ->
+                        val f = remember(fn) { repo.imageFile(fn) }
+                        val thumb = rememberMemoThumb(f, 360)
+                        Box(
+                            modifier = Modifier
+                                .size(width = 92.dp, height = 68.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { onImageClick(f) }
+                        ) {
+                            if (thumb != null) {
+                                Image(
+                                    bitmap = thumb,
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val foot = buildList {
+                if (!categoryName.isNullOrEmpty()) add(categoryName)
+                if (note.updatedAt > 0L) add(formatMemoTime(note.updatedAt))
+            }.joinToString(" · ")
+            if (foot.isNotEmpty()) {
+                Text(
+                    text = foot,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TodoEditorDialog(
+    initial: TodoItem?,
+    categories: List<MemoCategory>,
+    defaultCategoryId: String,
+    onDismiss: () -> Unit,
+    onSave: (title: String, priority: Int, pinned: Boolean, catId: String, dueAt: Long) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    var title by remember { mutableStateOf(initial?.title ?: "") }
+    var priority by remember { mutableStateOf(initial?.priority ?: 0) }
+    var pinned by remember { mutableStateOf(initial?.pinned ?: false) }
+    var catId by remember { mutableStateOf(initial?.categoryId ?: defaultCategoryId) }
+    var dueAt by remember { mutableStateOf(initial?.dueAt ?: 0L) }
+    var showTimePick by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "新建待办" else "编辑待办") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("待办内容") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("优先级", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(0 to "无", 1 to "低", 2 to "中", 3 to "高").forEach { (p, label) ->
+                        FilterChip(
+                            selected = priority == p,
+                            onClick = { priority = p },
+                            label = { Text(label) },
+                            colors = memoChipColors()
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("置顶显示", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                }
+                if (categories.isNotEmpty()) {
+                    Text("分类", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = catId.isEmpty(),
+                            onClick = { catId = "" },
+                            label = { Text("未分类") },
+                            colors = memoChipColors()
+                        )
+                        categories.forEach { c ->
+                            FilterChip(
+                                selected = catId == c.id,
+                                onClick = { catId = c.id },
+                                label = { Text(c.name) },
+                                colors = memoChipColors()
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = if (dueAt > 0L) "提醒时间：${formatMemoTime(dueAt)}" else "提醒时间：未设置",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AssistChip(onClick = { dueAt = 0L }, label = { Text("不提醒") })
+                    AssistChip(
+                        onClick = { dueAt = System.currentTimeMillis() + 3_600_000L },
+                        label = { Text("1小时后") }
+                    )
+                    AssistChip(
+                        onClick = {
+                            val cal = Calendar.getInstance().apply {
+                                set(Calendar.HOUR_OF_DAY, 20); set(Calendar.MINUTE, 0)
+                                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                                if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                            }
+                            dueAt = cal.timeInMillis
+                        },
+                        label = { Text("今晚20:00") }
+                    )
+                    AssistChip(
+                        onClick = { showTimePick = true },
+                        label = { Text("选时间") }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = title.isNotBlank(),
+                onClick = { onSave(title.trim(), priority, pinned, catId, dueAt) }
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
+
+    if (showTimePick) {
+        val cal = remember { Calendar.getInstance().apply { if (dueAt > 0L) timeInMillis = dueAt } }
+        val tpState = rememberTimePickerState(
+            initialHour = cal.get(Calendar.HOUR_OF_DAY),
+            initialMinute = cal.get(Calendar.MINUTE),
+            is24Hour = true
+        )
+        Dialog(
+            onDismissRequest = { showTimePick = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("选择提醒时间", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(12.dp))
+                    TimePicker(state = tpState)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(onClick = { showTimePick = false }) { Text("取消") }
+                        TextButton(onClick = {
+                            val target = Calendar.getInstance().apply {
+                                set(Calendar.HOUR_OF_DAY, tpState.hour)
+                                set(Calendar.MINUTE, tpState.minute)
+                                set(Calendar.SECOND, 0)
+                                set(Calendar.MILLISECOND, 0)
+                                if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                            }
+                            dueAt = target.timeInMillis
+                            showTimePick = false
+                        }) { Text("确定") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoEditorDialog(
+    initial: MemoNote?,
+    repo: MemoRepo,
+    categories: List<MemoCategory>,
+    defaultCategoryId: String,
+    onDismiss: () -> Unit,
+    onSave: (MemoNote) -> Unit,
+    onDelete: (() -> Unit)?
+) {
+    val scope = rememberCoroutineScope()
+    var title by remember { mutableStateOf(initial?.title ?: "") }
+    var content by remember { mutableStateOf(initial?.content ?: "") }
+    var pinned by remember { mutableStateOf(initial?.pinned ?: false) }
+    var catId by remember { mutableStateOf(initial?.categoryId ?: defaultCategoryId) }
+    var images by remember { mutableStateOf(initial?.images ?: emptyList()) }
+    var addedInSession by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    fun dismissAndCleanup() {
+        val toClean = addedInSession
+        if (toClean.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+        }
+        onDismiss()
+    }
+
+    val imgPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(6)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val added = withContext(Dispatchers.IO) { uris.mapNotNull { repo.importImage(it) } }
+                images = images + added
+                addedInSession = addedInSession + added
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = ::dismissAndCleanup,
+        title = { Text(if (initial == null) "新建备忘录" else "编辑备忘录") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("标题") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it },
+                    label = { Text("内容") },
+                    minLines = 3,
+                    maxLines = 8,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("置顶备忘", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                }
+                if (categories.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = catId.isEmpty(),
+                            onClick = { catId = "" },
+                            label = { Text("未分类") },
+                            colors = memoChipColors()
+                        )
+                        categories.forEach { c ->
+                            FilterChip(
+                                selected = catId == c.id,
+                                onClick = { catId = c.id },
+                                label = { Text(c.name) },
+                                colors = memoChipColors()
+                            )
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("图片附件（${images.size}）", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = {
+                        imgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }) { Text("+ 插入图片") }
+                }
+                if (images.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        images.forEach { fn ->
+                            val f = remember(fn) { repo.imageFile(fn) }
+                            val thumb = rememberMemoThumb(f, 300)
+                            Box(
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = null,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.55f))
+                                        .clickable {
+                                            images = images - fn
+                                            if (fn in addedInSession) {
+                                                addedInSession = addedInSession - fn
+                                                scope.launch(Dispatchers.IO) { repo.deleteImageFile(fn) }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.Close, contentDescription = "移除", tint = Color.White, modifier = Modifier.size(12.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = title.isNotBlank() || content.isNotBlank() || images.isNotEmpty(),
+                onClick = {
+                    val removedOld = initial?.images?.filterNot { it in images }.orEmpty()
+                    if (removedOld.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) { removedOld.forEach { repo.deleteImageFile(it) } }
+                    }
+                    onSave(
+                        MemoNote(
+                            id = initial?.id ?: "",
+                            title = title.trim(),
+                            content = content.trim(),
+                            pinned = pinned,
+                            categoryId = catId,
+                            images = images,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = {
+                        val toClean = addedInSession
+                        if (toClean.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
+                        }
+                        onDelete()
+                    }) {
+                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = ::dismissAndCleanup) { Text("取消") }
+            }
+        }
+    )
+}
+
+/** 放在「设置」页里的待办桌面小组件外观设置卡（不打扰记事页主视觉） */
+@Composable
+fun TodoWidgetSettingsCard() {
+    val ctx = LocalContext.current.applicationContext
+    val wPrefs = remember { TodoWidgetPrefs(ctx) }
+    val repo = remember { MemoRepo.get(ctx) }
+
+    var bgMode by remember { mutableStateOf(wPrefs.bgMode) }
+    var opacity by remember { mutableStateOf(wPrefs.opacity) }
+    var textTheme by remember { mutableStateOf(wPrefs.textTheme) }
+    var hideCompleted by remember { mutableStateOf(wPrefs.hideCompleted) }
+    var catId by remember { mutableStateOf(wPrefs.categoryId) }
+    var blurPosX by remember { mutableStateOf(wPrefs.blurPosX) }
+    var blurPosY by remember { mutableStateOf(wPrefs.blurPosY) }
+    var categories by remember { mutableStateOf<List<MemoCategory>>(emptyList()) }
+    val rev by repo.revision.collectAsState()
+
+    LaunchedEffect(rev) {
+        categories = withContext(Dispatchers.IO) { repo.loadCategories() }
+        catId = wPrefs.categoryId
+        blurPosX = wPrefs.blurPosX
+        blurPosY = wPrefs.blurPosY
+    }
+
+    fun applyChange() {
+        TodoWidgetCore.scheduleRefresh(ctx)
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "待办桌面小组件",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "长按桌面 → 小组件 →「壁纸轮播 · 待办 2×2 / 4×2 / 2×4」，点左边方框打勾沉底，点 + 直接速记。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "frosted" to "半透明磨砂",
+                    "wallpaper_blur" to "壁纸联动虚化",
+                    "transparent" to "纯透明"
+                ).forEach { (key, label) ->
+                    FilterChip(
+                        selected = bgMode == key,
+                        onClick = {
+                            bgMode = key
+                            wPrefs.bgMode = key
+                            applyChange()
+                        },
+                        label = { Text(label) },
+                        colors = memoChipColors()
+                    )
+                }
+            }
+            Column {
+                Text(
+                    text = "背景浓度：$opacity%",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Slider(
+                    value = opacity.toFloat(),
+                    onValueChange = { opacity = it.toInt() },
+                    onValueChangeFinished = {
+                        wPrefs.opacity = opacity
+                        applyChange()
+                    },
+                    valueRange = 0f..85f
+                )
+            }
+            if (bgMode == "wallpaper_blur") {
+                Text(
+                    text = "覆盖区域对齐：点一次小组件右上角 + 会自动读取桌面位置；若移动了位置，可再点一次 + 或拖动下方滑块微调。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Column {
+                    Text(
+                        text = "水平位置（左 → 右）：$blurPosX%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Slider(
+                        value = blurPosX.toFloat(),
+                        onValueChange = { blurPosX = it.toInt() },
+                        onValueChangeFinished = {
+                            wPrefs.clearAutoWidgetRects()
+                            wPrefs.blurPosX = blurPosX
+                            applyChange()
+                        },
+                        valueRange = 0f..100f
+                    )
+                    Text(
+                        text = "垂直位置（上 → 下）：$blurPosY%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Slider(
+                        value = blurPosY.toFloat(),
+                        onValueChange = { blurPosY = it.toInt() },
+                        onValueChangeFinished = {
+                            wPrefs.clearAutoWidgetRects()
+                            wPrefs.blurPosY = blurPosY
+                            applyChange()
+                        },
+                        valueRange = 0f..100f
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("light" to "浅色白字", "dark" to "深色黑字").forEach { (key, label) ->
+                    FilterChip(
+                        selected = textTheme == key,
+                        onClick = {
+                            textTheme = key
+                            wPrefs.textTheme = key
+                            applyChange()
+                        },
+                        label = { Text(label) },
+                        colors = memoChipColors()
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("桌面隐藏已完成项", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        if (hideCompleted) "勾选后从桌面隐藏（App 里仍保留）" else "勾选后划删除线并自动移到底部",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = hideCompleted,
+                    onCheckedChange = {
+                        hideCompleted = it
+                        wPrefs.hideCompleted = it
+                        applyChange()
+                    }
+                )
+            }
+            if (categories.isNotEmpty()) {
+                Text("桌面显示分类", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = catId.isEmpty(),
+                        onClick = {
+                            catId = ""
+                            wPrefs.categoryId = ""
+                            applyChange()
+                        },
+                        label = { Text("全部") },
+                        colors = memoChipColors()
+                    )
+                    categories.forEach { c ->
+                        FilterChip(
+                            selected = catId == c.id,
+                            onClick = {
+                                catId = c.id
+                                wPrefs.categoryId = c.id
+                                applyChange()
+                            },
+                            label = { Text(c.name) },
+                            colors = memoChipColors()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

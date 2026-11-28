@@ -130,6 +130,7 @@ fun AppScreen() {
     val phone = widthDp < 600          // 手机：底部导航 + 2 列 + 紧凑布局
 
     var page by remember { mutableStateOf(0) }
+    val memoActions = remember { MemoPageActions() }
 
     var list by remember { mutableStateOf<List<WallpaperItem>>(emptyList()) }
     var groups by remember { mutableStateOf<List<WallpaperGroup>>(emptyList()) }
@@ -304,6 +305,16 @@ fun AppScreen() {
                         )
                     }
                 )
+            } else if (page == 2) {
+                ExtendedFloatingActionButton(
+                    onClick = { memoActions.onFabClick() },
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                    text = {
+                        Text(if (memoActions.activeSubTab == 0) "新建待办" else "新建备忘")
+                    }
+                )
             }
         }
     ) { innerPadding ->
@@ -393,6 +404,12 @@ fun AppScreen() {
                             selectedGroup = g.id
                             page = 0
                         }
+                    )
+                    2 -> MemoPage(
+                        wide = wide,
+                        phone = phone,
+                        actions = memoActions,
+                        onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
                     else -> SettingsPage(
                         wide = wide,
@@ -650,6 +667,7 @@ private data class NavItem(val label: String, val icon: ImageVector)
 private val NavItems = listOf(
     NavItem("壁纸", Icons.Filled.Home),
     NavItem("分组", Icons.Filled.List),
+    NavItem("记事", MemoNavIcon),
     NavItem("设置", Icons.Filled.Settings)
 )
 
@@ -1539,8 +1557,11 @@ private fun SettingsPage(
         }
 
         Spacer(Modifier.height(12.dp))
+        TodoWidgetSettingsCard()
+
+        Spacer(Modifier.height(12.dp))
         Text(
-            text = "小组件：长按桌面空白处 → 小组件 → 壁纸轮播（带按钮）/ 壁纸轮播·纯净（点哪都换）",
+            text = "小组件：长按桌面空白处 → 小组件 → 壁纸轮播（带按钮）/ 壁纸轮播·纯净 / 壁纸轮播·待办清单",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

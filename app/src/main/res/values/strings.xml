@@ -3,6 +3,12 @@
     <string name="app_name">壁纸轮播</string>
     <string name="widget_label">壁纸轮播</string>
     <string name="widget_label_plain">壁纸轮播 · 纯净</string>
+    <string name="widget_label_todo_2x2">壁纸轮播 · 待办 2×2</string>
+    <string name="widget_label_todo_4x2">壁纸轮播 · 待办 4×2</string>
+    <string name="widget_label_todo_2x4">壁纸轮播 · 待办 2×4</string>
     <string name="widget_desc">整块显示当前壁纸，右下角按钮点一下换一张</string>
     <string name="widget_desc_plain">整块显示当前壁纸，没有按钮，点一下就换一张</string>
+    <string name="widget_desc_todo_2x2">紧凑方卡待办，点左边方框直接打勾划线并沉底</string>
+    <string name="widget_desc_todo_4x2">横条宽卡待办，适合放桌面顶部或底部，不遮挡壁纸主体</string>
+    <string name="widget_desc_todo_2x4">竖长侧栏待办，适合贴在平板/手机桌面左右两侧</string>
 </resources>

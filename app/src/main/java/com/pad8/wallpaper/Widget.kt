@@ -189,7 +189,9 @@ object WidgetCore {
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val radius = minOf(28f * ctx.resources.displayMetrics.density, h * 0.18f)
+            val sysRadius = runCatching { ctx.resources.getDimension(R.dimen.widget_corner_radius) }
+                .getOrElse { 24f * ctx.resources.displayMetrics.density }
+            val radius = minOf(sysRadius, minOf(w, h) * 0.25f)
             val path = Path().apply {
                 addRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), radius, radius, Path.Direction.CW)
             }
@@ -234,11 +236,29 @@ class SwitchWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         refreshAsync(context, SwitchWidgetProvider::class.java, WidgetCore.Style.BUTTON)
     }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: android.os.Bundle
+    ) {
+        refreshAsync(context, SwitchWidgetProvider::class.java, WidgetCore.Style.BUTTON)
+    }
 }
 
 /** 纯净无按钮的小组件（方案 D） */
 class PlainWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+        refreshAsync(context, PlainWidgetProvider::class.java, WidgetCore.Style.PLAIN)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: android.os.Bundle
+    ) {
         refreshAsync(context, PlainWidgetProvider::class.java, WidgetCore.Style.PLAIN)
     }
 }

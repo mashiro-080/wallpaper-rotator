@@ -1,0 +1,452 @@
+package com.pad8.wallpaper
+
+import android.content.Context
+import android.net.Uri
+import android.util.AtomicFile
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/** 一条待办事项。priority: 0=无, 1=低, 2=中, 3=高；dueAt=0 表示未设提醒 */
+data class TodoItem(
+    val id: String,
+    val title: String,
+    val done: Boolean = false,
+    val priority: Int = 0,
+    val pinned: Boolean = false,
+    val categoryId: String = "",
+    val dueAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val doneAt: Long = 0L
+)
+
+/** 一条备忘录（支持纯文字或图文混排，图片存私有目录 filesDir/memo_images） */
+data class MemoNote(
+    val id: String,
+    val title: String,
+    val content: String,
+    val pinned: Boolean = false,
+    val categoryId: String = "",
+    val images: List<String> = emptyList(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+/** 用户自建的记事分类（待办与备忘录共用，默认为空） */
+data class MemoCategory(
+    val id: String,
+    val name: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+/** 记事仓库：沿用 AtomicFile 原子写入，避免进程中途被杀写坏 JSON */
+class MemoRepo private constructor(private val ctx: Context) {
+
+    private val _revision = MutableStateFlow(0L)
+    /** 每次待办/备忘/分类发生变更都会自增，供 App 界面与桌面小组件实时同步 */
+    val revision: StateFlow<Long> = _revision
+
+    private val todosFile get() = File(ctx.filesDir, "todos.json")
+    private val memosFile get() = File(ctx.filesDir, "memos.json")
+    private val catsFile get() = File(ctx.filesDir, "memo_categories.json")
+    private val imgDir: File by lazy { File(ctx.filesDir, "memo_images").also { it.mkdirs() } }
+
+    // 内存镜像缓存：冷启动从磁盘加载一次，之后读写都在锁内同步更新，免去反复解析 JSON 的 I/O 开销
+    private var todosCache: List<TodoItem>? = null
+    private var memosCache: List<MemoNote>? = null
+    private var catsCache: List<MemoCategory>? = null
+
+    fun imageFile(fileName: String): File = File(imgDir, fileName)
+
+    private fun readJson(f: File): String? = try {
+        val af = AtomicFile(f)
+        if (!f.exists() && !File(f.path + ".bak").exists()) null
+        else String(af.readFully(), Charsets.UTF_8)
+    } catch (t: Throwable) {
+        null
+    }
+
+    private fun writeJson(f: File, text: String) {
+        val af = AtomicFile(f)
+        var out: java.io.FileOutputStream? = null
+        try {
+            out = af.startWrite()
+            out.write(text.toByteArray(Charsets.UTF_8))
+            af.finishWrite(out)
+        } catch (t: Throwable) {
+            if (out != null) af.failWrite(out)
+            AppLog.d(ctx, "memo", "写入 ${f.name} 失败", t)
+        }
+    }
+
+    // ---------- 待办 ----------
+
+    /** 按规则排序：未完成在前（置顶 → 优先级高到低 → 最新创建），已完成自动沉底 */
+    fun sortTodos(list: List<TodoItem>): List<TodoItem> =
+        list.sortedWith(
+            compareBy<TodoItem> { it.done }
+                .thenByDescending { if (it.done) false else it.pinned }
+                .thenByDescending { if (it.done) 0 else it.priority }
+                .thenByDescending { if (it.done) it.doneAt else it.createdAt }
+        )
+
+    @Synchronized
+    fun loadTodos(): List<TodoItem> {
+        todosCache?.let { return it }
+        val text = readJson(todosFile) ?: return emptyList<TodoItem>().also { todosCache = it }
+        val loaded = try {
+            val arr = JSONArray(text)
+            val out = ArrayList<TodoItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    TodoItem(
+                        id = o.getString("id"),
+                        title = o.optString("title", ""),
+                        done = o.optBoolean("done", false),
+                        priority = o.optInt("priority", 0).coerceIn(0, 3),
+                        pinned = o.optBoolean("pinned", false),
+                        categoryId = o.optString("categoryId", ""),
+                        dueAt = o.optLong("dueAt", 0L),
+                        createdAt = o.optLong("createdAt", 0L),
+                        doneAt = o.optLong("doneAt", 0L)
+                    )
+                )
+            }
+            sortTodos(out)
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        todosCache = loaded
+        return loaded
+    }
+
+    @Synchronized
+    private fun saveTodos(items: List<TodoItem>) {
+        val sorted = sortTodos(items)
+        val arr = JSONArray()
+        sorted.forEach { t ->
+            arr.put(
+                JSONObject()
+                    .put("id", t.id)
+                    .put("title", t.title)
+                    .put("done", t.done)
+                    .put("priority", t.priority)
+                    .put("pinned", t.pinned)
+                    .put("categoryId", t.categoryId)
+                    .put("dueAt", t.dueAt)
+                    .put("createdAt", t.createdAt)
+                    .put("doneAt", t.doneAt)
+            )
+        }
+        writeJson(todosFile, arr.toString())
+        todosCache = sorted
+        _revision.value += 1L
+    }
+
+    @Synchronized
+    fun addTodo(
+        title: String,
+        priority: Int = 0,
+        pinned: Boolean = false,
+        categoryId: String = "",
+        dueAt: Long = 0L
+    ): TodoItem {
+        val item = TodoItem(
+            id = UUID.randomUUID().toString().replace("-", "").take(12),
+            title = title.trim(),
+            done = false,
+            priority = priority.coerceIn(0, 3),
+            pinned = pinned,
+            categoryId = categoryId,
+            dueAt = dueAt,
+            createdAt = System.currentTimeMillis(),
+            doneAt = 0L
+        )
+        saveTodos(loadTodos() + item)
+        return item
+    }
+
+    @Synchronized
+    fun updateTodo(updated: TodoItem) {
+        val list = loadTodos().map { if (it.id == updated.id) updated else it }
+        saveTodos(list)
+    }
+
+    @Synchronized
+    fun toggleTodo(id: String): TodoItem? {
+        var result: TodoItem? = null
+        val now = System.currentTimeMillis()
+        val list = loadTodos().map { t ->
+            if (t.id == id) {
+                val nextDone = !t.done
+                t.copy(done = nextDone, doneAt = if (nextDone) now else 0L).also { result = it }
+            } else t
+        }
+        if (result != null) saveTodos(list)
+        return result
+    }
+
+    @Synchronized
+    fun deleteTodo(id: String) {
+        val all = loadTodos()
+        val next = all.filterNot { it.id == id }
+        if (next.size != all.size) saveTodos(next)
+    }
+
+    @Synchronized
+    fun clearCompletedTodos(): Int {
+        val all = loadTodos()
+        val remain = all.filterNot { it.done }
+        val removed = all.size - remain.size
+        if (removed > 0) saveTodos(remain)
+        return removed
+    }
+
+    // ---------- 备忘录 ----------
+
+    @Synchronized
+    fun loadMemos(): List<MemoNote> {
+        memosCache?.let { return it }
+        val text = readJson(memosFile) ?: return emptyList<MemoNote>().also { memosCache = it }
+        val loaded = try {
+            val arr = JSONArray(text)
+            val out = ArrayList<MemoNote>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val imgsArr = o.optJSONArray("images")
+                val imgs = ArrayList<String>()
+                if (imgsArr != null) {
+                    for (j in 0 until imgsArr.length()) {
+                        val fn = imgsArr.optString(j)
+                        if (fn.isNotEmpty() && imageFile(fn).exists()) imgs.add(fn)
+                    }
+                }
+                out.add(
+                    MemoNote(
+                        id = o.getString("id"),
+                        title = o.optString("title", ""),
+                        content = o.optString("content", ""),
+                        pinned = o.optBoolean("pinned", false),
+                        categoryId = o.optString("categoryId", ""),
+                        images = imgs,
+                        updatedAt = o.optLong("updatedAt", 0L)
+                    )
+                )
+            }
+            out.sortedWith(compareByDescending<MemoNote> { it.pinned }.thenByDescending { it.updatedAt })
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        memosCache = loaded
+        return loaded
+    }
+
+    @Synchronized
+    private fun saveMemos(items: List<MemoNote>) {
+        val sorted = items.sortedWith(compareByDescending<MemoNote> { it.pinned }.thenByDescending { it.updatedAt })
+        val arr = JSONArray()
+        sorted.forEach { m ->
+            val imgsArr = JSONArray()
+            m.images.forEach { imgsArr.put(it) }
+            arr.put(
+                JSONObject()
+                    .put("id", m.id)
+                    .put("title", m.title)
+                    .put("content", m.content)
+                    .put("pinned", m.pinned)
+                    .put("categoryId", m.categoryId)
+                    .put("images", imgsArr)
+                    .put("updatedAt", m.updatedAt)
+            )
+        }
+        writeJson(memosFile, arr.toString())
+        memosCache = sorted
+        _revision.value += 1L
+    }
+
+    @Synchronized
+    fun upsertMemo(note: MemoNote): MemoNote {
+        val saved = note.copy(
+            id = note.id.ifEmpty { UUID.randomUUID().toString().replace("-", "").take(12) },
+            title = note.title.trim(),
+            updatedAt = System.currentTimeMillis()
+        )
+        val all = loadMemos()
+        val exists = all.any { it.id == saved.id }
+        val next = if (exists) all.map { if (it.id == saved.id) saved else it } else all + saved
+        saveMemos(next)
+        return saved
+    }
+
+    @Synchronized
+    fun deleteMemo(id: String) {
+        val all = loadMemos()
+        val target = all.firstOrNull { it.id == id } ?: return
+        target.images.forEach { runCatching { imageFile(it).delete() } }
+        saveMemos(all.filterNot { it.id == id })
+    }
+
+    @Synchronized
+    fun importImage(uri: Uri): String? {
+        val name = "m_" + UUID.randomUUID().toString().replace("-", "").take(12) + ".jpg"
+        imgDir.mkdirs()
+        val target = File(imgDir, name)
+        return try {
+            val input = ctx.contentResolver.openInputStream(uri) ?: return null
+            input.use { src ->
+                target.outputStream().use { dst -> src.copyTo(dst, 256 * 1024) }
+            }
+            if (target.length() <= 0L) {
+                target.delete()
+                null
+            } else name
+        } catch (t: Throwable) {
+            target.delete()
+            null
+        }
+    }
+
+    fun deleteImageFile(fileName: String) {
+        runCatching { imageFile(fileName).delete() }
+    }
+
+    // ---------- 自定义分类 ----------
+
+    @Synchronized
+    fun loadCategories(): List<MemoCategory> {
+        catsCache?.let { return it }
+        val text = readJson(catsFile) ?: return emptyList<MemoCategory>().also { catsCache = it }
+        val loaded = try {
+            val arr = JSONArray(text)
+            val out = ArrayList<MemoCategory>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    MemoCategory(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        createdAt = o.optLong("createdAt", 0L)
+                    )
+                )
+            }
+            out
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        catsCache = loaded
+        return loaded
+    }
+
+    @Synchronized
+    private fun saveCategories(items: List<MemoCategory>) {
+        val arr = JSONArray()
+        items.forEach { c ->
+            arr.put(JSONObject().put("id", c.id).put("name", c.name).put("createdAt", c.createdAt))
+        }
+        writeJson(catsFile, arr.toString())
+        catsCache = items
+        _revision.value += 1L
+    }
+
+    @Synchronized
+    fun createCategory(name: String): MemoCategory {
+        val c = MemoCategory(
+            id = UUID.randomUUID().toString().replace("-", "").take(10),
+            name = name.trim(),
+            createdAt = System.currentTimeMillis()
+        )
+        saveCategories(loadCategories() + c)
+        return c
+    }
+
+    /** 删分类不删内容：该分类下的待办和备忘自动变为未分类 */
+    @Synchronized
+    fun deleteCategory(id: String) {
+        val cats = loadCategories()
+        val nextCats = cats.filterNot { it.id == id }
+        if (nextCats.size != cats.size) saveCategories(nextCats)
+        val allTodos = loadTodos()
+        if (allTodos.any { it.categoryId == id }) {
+            saveTodos(allTodos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })
+        }
+        val allMemos = loadMemos()
+        if (allMemos.any { it.categoryId == id }) {
+            saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var inst: MemoRepo? = null
+
+        fun get(ctx: Context): MemoRepo = inst ?: synchronized(this) {
+            inst ?: MemoRepo(ctx.applicationContext).also { inst = it }
+        }
+    }
+}
+
+/** 桌面待办小组件外观与筛选设置 */
+class TodoWidgetPrefs(ctx: Context) {
+    private val sp = ctx.applicationContext.getSharedPreferences("bizhi_todo_widget", Context.MODE_PRIVATE)
+
+    /** 背景样式：frosted=半透明磨砂 / wallpaper_blur=跟随当前壁纸虚化 / transparent=纯透明 */
+    var bgMode: String
+        get() = sp.getString("bgMode", "frosted") ?: "frosted"
+        set(v) { sp.edit().putString("bgMode", v).apply() }
+
+    /** 背景不透明度（0~85%） */
+    var opacity: Int
+        get() = sp.getInt("opacity", 42).coerceIn(0, 85)
+        set(v) { sp.edit().putInt("opacity", v.coerceIn(0, 85)).apply() }
+
+    /** 文字颜色：light=白色字（适合深色/磨砂底）/ dark=深色字（适合浅色壁纸） */
+    var textTheme: String
+        get() = sp.getString("textTheme", "light") ?: "light"
+        set(v) { sp.edit().putString("textTheme", v).apply() }
+
+    /** 已完成项是否从桌面隐藏（false=沉底保留，true=桌面隐藏） */
+    var hideCompleted: Boolean
+        get() = sp.getBoolean("hideCompleted", false)
+        set(v) { sp.edit().putBoolean("hideCompleted", v).apply() }
+
+    /** 小组件筛选分类（空字符串=全部待办） */
+    var categoryId: String
+        get() = sp.getString("categoryId", "") ?: ""
+        set(v) { sp.edit().putString("categoryId", v).apply() }
+
+    /** 壁纸联动虚化对齐位置：水平 0~100%（左到右） */
+    var blurPosX: Int
+        get() = sp.getInt("blurPosX", 50).coerceIn(0, 100)
+        set(v) { sp.edit().putInt("blurPosX", v.coerceIn(0, 100)).apply() }
+
+    /** 壁纸联动虚化对齐位置：垂直 0~100%（上到下） */
+    var blurPosY: Int
+        get() = sp.getInt("blurPosY", 50).coerceIn(0, 100)
+        set(v) { sp.edit().putInt("blurPosY", v.coerceIn(0, 100)).apply() }
+
+    /** 自动记录单个小组件在屏幕上的归一化覆盖区域（0f..1f），格式 "l,t,r,b" */
+    fun saveWidgetRect(id: Int, l: Float, t: Float, r: Float, b: Float) {
+        sp.edit().putString("wrect_$id", "$l,$t,$r,$b").apply()
+    }
+
+    fun loadWidgetRect(id: Int): FloatArray? {
+        val raw = sp.getString("wrect_$id", null) ?: return null
+        val parts = raw.split(",")
+        if (parts.size != 4) return null
+        return runCatching { FloatArray(4) { parts[it].toFloat() } }.getOrNull()
+    }
+
+    fun removeWidgetRect(id: Int) {
+        sp.edit().remove("wrect_$id").apply()
+    }
+
+    /** 手动调整位置滑块时清掉自动缓存，让滑块立刻生效 */
+    fun clearAutoWidgetRects() {
+        val edit = sp.edit()
+        sp.all.keys.filter { it.startsWith("wrect_") }.forEach { edit.remove(it) }
+        edit.apply()
+    }
+}

@@ -12,8 +12,8 @@ android {
         applicationId = "com.pad8.wallpaper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "3.7"
+        versionCode = 32
+        versionName = "3.17"
         vectorDrawables { useSupportLibrary = true }
     }
 
