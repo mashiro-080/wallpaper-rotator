@@ -2020,6 +2020,9 @@ private fun SettingsPage(
         TodoWidgetSettingsCard()
 
         Spacer(Modifier.height(12.dp))
+        MemoBackupSettingsCard(onShowMessage = onShowMessage)
+
+        Spacer(Modifier.height(12.dp))
         BillSettingsCard(onShowMessage = onShowMessage)
 
         Spacer(Modifier.height(12.dp))
@@ -2304,13 +2307,15 @@ private fun MoveGroupDialog(
 
 // ------------------------------------------------------------------ 小工具
 /** 缩略图缓存按字节计：最多占应用可用内存的 1/8，避免张数一多把内存吃满 */
-private object ThumbCache {
+internal object ThumbCache {
     val cache = object : LruCache<String, ImageBitmap>(
         (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(16 * 1024, 64 * 1024)
     ) {
         override fun sizeOf(key: String, value: ImageBitmap): Int =
             (value.asAndroidBitmap().byteCount / 1024).coerceAtLeast(1)
     }
+
+    fun evictAll() = cache.evictAll()
 }
 
 @Composable

@@ -453,28 +453,28 @@ object Switcher {
     }
 }
 
-/** 闹钟到点：系统拉起 App 执行切换 */
+/** 闹钟到点：系统拉起 App 执行切换（复用有界线程池，WakeLock 收紧至 15 秒防电损与 ANR） */
 class AlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val ctx = context.applicationContext
         AppLog.d(ctx, "alarm", "闹钟触发，开始执行")
         val pending = goAsync()
-        Thread {
+        AppExecutors.bg.execute {
             val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
             val lock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bizhi:switch")
             try {
-                lock?.acquire(60_000L)
+                lock?.acquire(15_000L)
                 Switcher.run(ctx, "闹钟")
             } catch (t: Throwable) {
                 AppLog.d(ctx, "alarm", "闹钟执行异常", t)
                 // 失败也要把下一次排上，不然链条断掉
                 Scheduler.afterSwitch(ctx)
             } finally {
-                if (lock?.isHeld == true) lock.release()
+                if (lock?.isHeld == true) runCatching { lock.release() }
                 pending.finish()
             }
-        }.start()
+        }
     }
 }
 
@@ -485,9 +485,9 @@ class BootReceiver : BroadcastReceiver() {
         val ctx = context.applicationContext
         AppLog.d(ctx, "boot", "收到 ${intent.action}，开始重排")
         val pending = goAsync()
-        Thread {
+        AppExecutors.bg.execute {
             try {
-                runBlocking { Scheduler.ensure(ctx) }
+                runBlocking { Scheduler.ensure(ctx, forceRearm = true) }
                 WidgetCore.refreshAll(ctx)
                 TodoReminder.rescheduleAll(ctx)
                 runCatching { TodoWidgetCore.executor.submit { TodoWidgetCore.refreshAll(ctx) }.get() }
@@ -496,7 +496,7 @@ class BootReceiver : BroadcastReceiver() {
             } finally {
                 pending.finish()
             }
-        }.start()
+        }
     }
 }
 
@@ -598,6 +598,9 @@ object Scheduler {
     private const val UNIQUE_BACKUP = "bizhi_backup_switch_unique"
     private const val ALARM_REQUEST = 1001
 
+    @Volatile private var lastArmedAt: Long = 0L
+    @Volatile private var legacyCleaned: Boolean = false
+
     fun intervalMs(prefs: Prefs): Long =
         prefs.intervalMinutes.coerceIn(1, 24 * 60 * 30) * 60_000L
 
@@ -618,15 +621,17 @@ object Scheduler {
         return from + intervalMs(prefs)
     }
 
-    /** 排到指定时刻：闹钟 + 兜底任务 */
+    /** 排到指定时刻：主精确闹钟 + 省电兜底（具备精确闹钟权限时兜底延后 15 分钟，避免闹钟成功后 60 秒二次唤醒 CPU） */
     fun armAt(ctx: Context, at: Long) {
         val delay = (at - System.currentTimeMillis()).coerceAtLeast(0L)
-        armAlarm(ctx, delay, at)
-        enqueueBackup(ctx, delay + 60_000L)
+        val exact = armAlarm(ctx, delay, at)
+        val backupPadMs = if (exact) 15 * 60_000L else 60_000L
+        enqueueBackup(ctx, delay + backupPadMs)
+        lastArmedAt = at
     }
 
-    private fun armAlarm(ctx: Context, delayMs: Long, at: Long) {
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+    private fun armAlarm(ctx: Context, delayMs: Long, at: Long): Boolean {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
         val pi = alarmIntent(ctx)
         val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
         try {
@@ -640,6 +645,7 @@ object Scheduler {
                 "排闹钟 ${AppLog.time(at)}（" + (if (exact) "精确" else "非精确·没给闹钟权限") +
                     "，${delayMs / 1000} 秒后）"
             )
+            return exact
         } catch (t: Throwable) {
             AppLog.d(ctx, "alarm", "排闹钟失败，改用非精确", t)
             try {
@@ -647,6 +653,7 @@ object Scheduler {
             } catch (t2: Throwable) {
                 AppLog.d(ctx, "alarm", "非精确闹钟也失败", t2)
             }
+            return false
         }
     }
 
@@ -701,6 +708,7 @@ object Scheduler {
             AppLog.d(ctx, "sched", "取消闹钟失败", t)
         }
         prefs.nextAt = 0L
+        lastArmedAt = 0L
     }
 
     /** 屏幕是否亮着 */
@@ -778,25 +786,20 @@ object Scheduler {
         armAt(ctx, due)
     }
 
-    /** App 启动 / 回到前台 / 开机时调用：该补的补，该排的排 */
-    suspend fun ensure(ctx: Context) {
-        // 清掉 v1.1 遗留的 WorkManager 链式排期
-        WorkManager.getInstance(ctx).cancelAllWorkByTag("bizhi_switch_chain")
+    /** App 启动 / 回到前台 / 开机时调用：该补的补，已排好的不重复写库省电 */
+    suspend fun ensure(ctx: Context, forceRearm: Boolean = false) {
+        if (!legacyCleaned) {
+            legacyCleaned = true
+            runCatching { WorkManager.getInstance(ctx).cancelAllWorkByTag("bizhi_switch_chain") }
+        }
 
         val prefs = Prefs(ctx)
         if (!prefs.autoSwitch) {
-            cancelPending(ctx, prefs)
-            AppLog.d(ctx, "sched", "ensure: 自动切换已暂停，跳过排期")
+            if (prefs.nextAt > 0L || lastArmedAt > 0L) cancelPending(ctx, prefs)
             return
         }
         val now = System.currentTimeMillis()
         val next = prefs.nextAt
-        AppLog.d(
-            ctx, "sched",
-            "ensure: 模式=${prefs.scheduleMode} 间隔=${prefs.intervalMinutes}分 " +
-                "每日时间=${prefs.dailyMinute / 60}时${prefs.dailyMinute % 60}分 " +
-                "nextAt=${AppLog.time(next)}"
-        )
         when {
             next <= 0L -> {
                 val due = nextDueAt(prefs)
@@ -804,7 +807,8 @@ object Scheduler {
                 armAt(ctx, due)
             }
             next <= now -> withContext(Dispatchers.IO) { Switcher.run(ctx, "补跑") }
-            else -> armAt(ctx, next)
+            forceRearm || lastArmedAt != next -> armAt(ctx, next)
+            else -> Unit // 已排好且未到点，跳过重复写 AlarmManager / WorkManager 省电
         }
     }
 

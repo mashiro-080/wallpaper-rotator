@@ -1,6 +1,9 @@
 package com.pad8.wallpaper
 
+import android.Manifest
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -390,9 +393,49 @@ fun BillPage(
     var editingBill by remember { mutableStateOf<BillRecord?>(null) }
     var confirmingPending by remember { mutableStateOf<PendingBill?>(null) }
     var showClearPendingConfirm by remember { mutableStateOf(false) }
+    var ocrBusy by remember { mutableStateOf(false) }
     var detailCategory by remember { mutableStateOf<CategoryStat?>(null) }
     var showExportMemo by remember { mutableStateOf(false) }
     var openedGeneratedMemo by remember { mutableStateOf<MemoNote?>(null) }
+
+    // 选图批量本地离线 OCR 记账（免权限，支持单张直开确认窗 / 多张批量入「待确认支出」）
+    val ocrPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        if (uris.isNotEmpty() && !ocrBusy) {
+            ocrBusy = true
+            scope.launch {
+                val created = withContext(Dispatchers.IO) {
+                    val out = ArrayList<PendingBill>()
+                    uris.forEach { uri ->
+                        val parsed = BillOcrEngine.recognizeUriSync(ctx, uri)
+                        if (parsed != null) {
+                            val item = repo.addPendingBill(
+                                channel = parsed.channel,
+                                amountCents = parsed.amountCents,
+                                merchant = parsed.merchant,
+                                rawText = parsed.rawSnippet,
+                                timestamp = System.currentTimeMillis(),
+                                sourceTag = parsed.sourceTag,
+                                allowDuplicate = true
+                            )
+                            out.add(item)
+                        }
+                    }
+                    out
+                }
+                ocrBusy = false
+                when {
+                    created.isEmpty() -> onShowMessage("未从所选截图中识别到微信/支付宝支出或转账")
+                    created.size == 1 -> {
+                        confirmingPending = created.first()
+                        onShowMessage("已识别：${created.first().merchant.ifBlank { "支出" }} ${BillMoney.format(created.first().amountCents)}")
+                    }
+                    else -> onShowMessage("已批量识别 ${created.size} 笔支出，已加入顶部「待确认支出」")
+                }
+            }
+        }
+    }
 
     // 实时监听权限状态
     var notifEnabled by remember { mutableStateOf(BillPermissionHelper.isNotificationListenerEnabled(ctx)) }
@@ -645,6 +688,23 @@ fun BillPage(
                     }
                 }
                 Spacer(Modifier.weight(1f))
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = !ocrBusy) {
+                            ocrPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                ) {
+                    Text(
+                        text = if (ocrBusy) "识图中…" else "识图记账",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(12.dp),
@@ -995,7 +1055,8 @@ fun BillPage(
                 scope.launch {
                     withContext(Dispatchers.IO) { memoRepo.deleteMemo(genNote.id) }
                 }
-            }
+            },
+            onExportMessage = onShowMessage
         )
     }
 }
@@ -2608,7 +2669,22 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
     var listenBankSms by remember { mutableStateOf(prefs.listenBankSms) }
     var timeoutAction by remember { mutableStateOf(prefs.timeoutAction) }
     var overlayBannerFallback by remember { mutableStateOf(prefs.overlayBannerFallback) }
+    var screenshotOcr by remember { mutableStateOf(prefs.screenshotOcrEnabled) }
+    var a11yOcrAssist by remember { mutableStateOf(prefs.a11yOcrAssist) }
+    var mediaPermOk by remember { mutableStateOf(BillScreenshotObserver.hasMediaReadPermission(ctx)) }
     var a11yEnabled by remember { mutableStateOf(prefs.a11yEnabled) }
+
+    val mediaPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        mediaPermOk = granted || BillScreenshotObserver.hasMediaReadPermission(ctx)
+        if (mediaPermOk && screenshotOcr) {
+            BillScreenshotObserver.ensureRegistered(ctx)
+            onShowMessage("已开启截屏自动本地 OCR 识图记账")
+        } else if (!mediaPermOk) {
+            onShowMessage("未授照片读取权限，仍可在记账页点「识图记账」手动选图")
+        }
+    }
     var sortByFreq by remember { mutableStateOf(prefs.sortByFrequency) }
     var defaultSavePreset by remember { mutableStateOf(prefs.defaultSaveCustomPreset) }
     var autoConfirmSec by remember { mutableStateOf(prefs.autoConfirmSeconds) }
@@ -2643,6 +2719,8 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 notifOk = BillPermissionHelper.isNotificationListenerEnabled(ctx)
                 overlayOk = BillPermissionHelper.canDrawOverlays(ctx)
                 a11yOk = BillPermissionHelper.isAccessibilityEnabled(ctx)
+                mediaPermOk = BillScreenshotObserver.hasMediaReadPermission(ctx)
+                if (mediaPermOk && screenshotOcr) BillScreenshotObserver.ensureRegistered(ctx)
                 captureLogs = repo.getCaptureLogs()
             }
         }
@@ -2750,23 +2828,63 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 BillSwitchRow("监听短信 / 银行卡 / 云闪付 / 小米钱包", "可选开关（默认关闭）· 覆盖银行卡自动代扣", listenBankSms) {
                     listenBankSms = it; prefs.listenBankSms = it
                 }
-                BillSwitchRow("澎湃 OS 悬浮提示条兜底", "后台大抽屉被拦截时 1.2 秒内弹系统级悬浮条", overlayBannerFallback) {
+                BillSwitchRow("澎湃 OS 悬浮提示条兜底", "后台大抽屉被拦截时 0.7 秒内弹系统级悬浮条", overlayBannerFallback) {
                     overlayBannerFallback = it; prefs.overlayBannerFallback = it
+                }
+                BillSwitchRow(
+                    "截屏自动本地 OCR 识图记账（推荐）",
+                    if (mediaPermOk) "在微信转账/支付页截屏即纯离线识图入待确认池，绝不读聊天记录"
+                    else "开启后需授一次照片权限监听截屏（记账页「识图记账」免权限随时可用）",
+                    screenshotOcr
+                ) { on ->
+                    screenshotOcr = on
+                    prefs.screenshotOcrEnabled = on
+                    if (on) {
+                        if (BillScreenshotObserver.hasMediaReadPermission(ctx)) {
+                            mediaPermOk = true
+                            BillScreenshotObserver.ensureRegistered(ctx)
+                        } else {
+                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                Manifest.permission.READ_MEDIA_IMAGES
+                            } else {
+                                Manifest.permission.READ_EXTERNAL_STORAGE
+                            }
+                            mediaPermLauncher.launch(perm)
+                        }
+                    } else {
+                        BillScreenshotObserver.unregister(ctx)
+                    }
+                }
+                if (screenshotOcr && !mediaPermOk) {
+                    OutlinedButton(
+                        onClick = {
+                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                Manifest.permission.READ_MEDIA_IMAGES
+                            } else {
+                                Manifest.permission.READ_EXTERNAL_STORAGE
+                            }
+                            mediaPermLauncher.launch(perm)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("授予截屏读取权限（仅监听截屏）") }
+                }
+                BillSwitchRow("无障碍内存 OCR 补全微信转账", "Android 11+ 遇到微信自绘转账页时自动内存识图（不落盘、不碰聊天）", a11yOcrAssist) {
+                    a11yOcrAssist = it; prefs.a11yOcrAssist = it
                 }
             }
             BillSwitchRow(
-                "无障碍精准识别（可选增强）",
-                if (a11yOk) "系统服务已开：可补全支付成功页完整商户名" else "未授无障碍权限，点下方前往开启",
+                "无障碍页面识别（微信/支付宝转账必开）",
+                if (a11yOk) "系统服务已开：可自动捕捉好友转账完成页与支付成功页" else "微信好友转账不发系统通知，点下方开启无障碍即可自动记账",
                 a11yEnabled
             ) {
                 a11yEnabled = it; prefs.a11yEnabled = it
                 if (it && !a11yOk) BillPermissionHelper.openAccessibilitySettings(ctx)
             }
-            if (a11yEnabled && !a11yOk) {
+            if (!a11yOk) {
                 OutlinedButton(
                     onClick = { BillPermissionHelper.openAccessibilitySettings(ctx) },
                     modifier = Modifier.fillMaxWidth()
-                ) { Text("去开启无障碍服务") }
+                ) { Text("去开启无障碍服务（支持微信转账）") }
             }
 
             // 模式 A 倒计时时长 & 倒计时结束动作

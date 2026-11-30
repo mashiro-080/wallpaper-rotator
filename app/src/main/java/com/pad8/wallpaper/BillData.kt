@@ -179,6 +179,18 @@ class BillRepo private constructor(private val ctx: Context) {
         null
     }
 
+    private fun backupCorruptFile(f: File) {
+        try {
+            if (f.exists() && f.length() > 0L) {
+                val bak = File(f.parentFile, "${f.nameWithoutExtension}.corrupt.${System.currentTimeMillis()}.json")
+                f.copyTo(bak, overwrite = true)
+                AppLog.d(ctx, "bill", "检测到损坏文件 ${f.name}，已隔离备份至 ${bak.name}")
+            }
+        } catch (t: Throwable) {
+            // 备份失败不影响主流程
+        }
+    }
+
     private fun writeJson(f: File, text: String) {
         val af = AtomicFile(f)
         var out: java.io.FileOutputStream? = null
@@ -237,6 +249,7 @@ class BillRepo private constructor(private val ctx: Context) {
             }
             out.sortedByDescending { it.timestamp }
         } catch (t: Throwable) {
+            backupCorruptFile(pendingFile)
             emptyList()
         }
         pendingCache = loaded
@@ -607,6 +620,7 @@ class BillRepo private constructor(private val ctx: Context) {
             }
             out.sortedByDescending { it.timestamp }
         } catch (t: Throwable) {
+            backupCorruptFile(recordsFile)
             emptyList()
         }
         recordsCache = loaded
@@ -947,9 +961,9 @@ class BillPrefs(ctx: Context) {
         get() = sp.getBoolean("autoCaptureEnabled", true)
         set(v) { sp.edit().putBoolean("autoCaptureEnabled", v).apply() }
 
-    /** 可选无障碍精准增强开关 */
+    /** 无障碍精准识别开关（微信/支付宝好友转账必开；用户开启系统无障碍服务后默认生效） */
     var a11yEnabled: Boolean
-        get() = sp.getBoolean("a11yEnabled", false)
+        get() = sp.getBoolean("a11yEnabled", true)
         set(v) { sp.edit().putBoolean("a11yEnabled", v).apply() }
 
     /** 按历史使用频率自动给支付种类排序 */
@@ -1011,10 +1025,20 @@ class BillPrefs(ctx: Context) {
         get() = sp.getString("timeoutAction", TIMEOUT_PENDING) ?: TIMEOUT_PENDING
         set(v) { sp.edit().putString("timeoutAction", v).apply() }
 
-    /** 澎湃 OS 后台拦截大抽屉时，1.2 秒内弹出系统级悬浮提示条兜底（默认开启） */
+    /** 澎湃 OS 后台拦截大抽屉时，0.7 秒内弹出系统级悬浮提示条兜底（默认开启） */
     var overlayBannerFallback: Boolean
         get() = sp.getBoolean("overlayBannerFallback", true)
         set(v) { sp.edit().putBoolean("overlayBannerFallback", v).apply() }
+
+    /** 截屏自动本地 OCR 识图记账（微信/支付宝转账页一截屏即自动识别并暂存/弹浮窗，默认开启） */
+    var screenshotOcrEnabled: Boolean
+        get() = sp.getBoolean("screenshotOcrEnabled", true)
+        set(v) { sp.edit().putBoolean("screenshotOcrEnabled", v).apply() }
+
+    /** Android 11+ 无障碍遇到微信自绘转账页读不到文字时，自动内存级本地 OCR 补全（不保存图片、不碰聊天页） */
+    var a11yOcrAssist: Boolean
+        get() = sp.getBoolean("a11yOcrAssist", true)
+        set(v) { sp.edit().putBoolean("a11yOcrAssist", v).apply() }
 
     companion object {
         const val TIMEOUT_PENDING = "pending"

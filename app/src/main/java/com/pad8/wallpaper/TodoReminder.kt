@@ -121,7 +121,7 @@ class TodoReminderReceiver : BroadcastReceiver() {
         val id = intent.getStringExtra("todo_id") ?: return
         val fallbackTitle = intent.getStringExtra("todo_title") ?: "有待办事项到期"
         val pending = goAsync()
-        Thread {
+        AppExecutors.bg.execute {
             try {
                 val item = MemoRepo.get(ctx).loadTodos().firstOrNull { it.id == id }
                 // 已完成或已删除的待办不再弹出过时通知
@@ -133,6 +133,6 @@ class TodoReminderReceiver : BroadcastReceiver() {
             } finally {
                 pending.finish()
             }
-        }.start()
+        }
     }
 }

@@ -139,6 +139,13 @@ object TodoWidgetCore {
         }, SETTLE_DELAY_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
+    /** 系统内存吃紧时释放桌面小组件底图缓存，压低后台内存占用 */
+    fun trimMemoryCache() {
+        executor.execute {
+            bgCache.clear()
+        }
+    }
+
     /** 壁纸或外观设置变化：清空背景缓存并全量刷新 */
     fun scheduleRefresh(ctx: Context) {
         val app = ctx.applicationContext

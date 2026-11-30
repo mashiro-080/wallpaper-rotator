@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,6 +22,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -136,33 +138,38 @@ object BillTextParser {
         return if (matched) BillRecord.CHANNEL_BANK else null
     }
 
-    // 排除收款/红包/退款与“自己转自己”的理财/还款通知（不排除宽泛的“提醒”，避免误杀交易提醒/扣费提醒）
+    // 排除收款/红包/退款、别人转给你、以及“自己转自己”的理财/还款通知（不排除宽泛的“提醒”，避免误杀交易提醒/扣费提醒）
     private val ignoreKeywords = listOf(
-        "收款", "到账", "收到", "入账", "收入", "转入", "退款", "退回", "红包", "转入余额", "转入零钱",
+        "收款", "到账", "收到", "入账", "收入", "转入", "退款", "退回", "退还", "红包", "转入余额", "转入零钱",
+        "向你转账", "待你确认", "请确认收款", "收到转账", "已收钱", "已收款", "收钱",
         "余额宝", "零钱通", "理财通", "基金", "信用卡还款", "花呗还款", "提现", "充值成功",
         "验证", "验证码", "动态码", "登录", "账单已出", "待付款", "即将到期", "还款提醒", "到期提醒", "缴费提醒",
         "余额查询", "扣费失败", "支付失败", "扣款失败", "余额不足"
     )
 
-    // 支出正向关键词（全面覆盖普通付款 + 微信/支付宝免密支付 + 自动扣费/续费 + 银行代扣）
+    // 支出正向关键词（全面覆盖普通付款 + 微信/支付宝转账 + 免密/自动扣费/续费 + 银行代扣）
     private val expenseKeywords = listOf(
-        "已支付", "支付成功", "付款成功", "支出", "消费", "扣款", "扣费", "扣除", "代扣",
+        "已支付", "支付成功", "付款成功", "已转账", "转账成功", "转出", "转给", "转账给",
+        "支出", "消费", "扣款", "扣费", "扣除", "代扣",
         "自动续费", "续费", "免密", "实付", "扣费凭证", "扣费成功", "消费金额", "已扣",
         "快捷支付", "付款", "向", "交易成功", "微信支付凭证", "支出人民币", "消费人民币"
     )
 
     private val bankStrictKeywords = listOf(
-        "消费", "支出", "扣款", "扣费", "扣除", "代扣", "支付", "快捷支付", "自动续费", "实付", "消费人民币", "支出人民币"
+        "消费", "支出", "扣款", "扣费", "扣除", "代扣", "支付", "快捷支付", "自动续费", "实付",
+        "转出", "转账", "消费人民币", "支出人民币"
     )
 
     private val amountPatterns = listOf(
         Regex("[¥￥]\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)"),
-        Regex("(?:扣费金额|消费金额|交易金额|支出金额|实付金额|付款金额|扣费|扣除|代扣|续费|实付|支出|已支付|支付|付款|消费|扣款|金额|人民币|RMB)[：:为]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?"),
+        Regex("(?:扣费金额|消费金额|交易金额|支出金额|实付金额|付款金额|转账金额|扣费|扣除|代扣|续费|实付|支出|已支付|支付|付款|消费|扣款|已转账|转账|转出|转给|金额|人民币|RMB)[：:为]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?"),
         Regex("([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元")
     )
 
     private val merchantPatterns = listOf(
-        Regex("(?:扣费项目|扣费服务|扣费商品|服务名称|商品名称|商户名称|商户|收款方|商家)[：:]\\s*([^，,。\\n]{1,30})"),
+        Regex("(?:扣费项目|扣费服务|扣费商品|服务名称|商品名称|商户名称|商户|收款方|收款人|商家)[：:]\\s*([^，,。\\n]{1,30})"),
+        Regex("待([^，,。\\s]{1,20}?)确认收款"),
+        Regex("转给\\s*([^，,。\\s¥￥0-9]{1,20})"),
         Regex("向\\s*([^，,。\\s¥￥0-9][^，,。¥￥]{1,26}?)\\s*(?:付款|支付|转账|扣费)"),
         Regex("在\\s*([^，,。\\s]{1,26}?)\\s*(?:消费|支付|付款|扣费)"),
         Regex("([^，,。\\s¥￥0-9:：]{2,18}?(?:VIP|会员|自动续费|免密支付|云服务|出行))"),
@@ -207,7 +214,7 @@ object BillTextParser {
         val combined = "$title $body".trim()
         if (combined.isEmpty()) return null
 
-        // 微信通道：只处理与支付/扣费/服务通知相关文案，避免普通好友聊天里提“¥20”误触发
+        // 微信通道：只处理与支付/转账/扣费/服务通知相关文案，避免普通好友聊天里提“¥20”误触发
         if (channel == BillRecord.CHANNEL_WECHAT) {
             val isWeChatPay = title.contains("微信支付") || body.contains("微信支付") ||
                 title.contains("服务通知") || body.contains("服务通知") ||
@@ -215,7 +222,9 @@ object BillTextParser {
                 body.contains("自动扣费") || body.contains("免密") ||
                 body.contains("自动续费") || body.contains("扣费成功") ||
                 body.contains("已扣费") || body.contains("已支付") ||
-                body.contains("付款成功") || body.contains("代扣")
+                body.contains("付款成功") || body.contains("代扣") ||
+                body.contains("已转账") || body.contains("转账成功") ||
+                body.contains("已转出")
             if (!isWeChatPay) return null
         }
 
@@ -229,6 +238,7 @@ object BillTextParser {
         val cents = extractAmountCents(combined) ?: return null
         val merchant = extractMerchant(title, body)
         val sourceTag = when {
+            combined.contains("转账") || combined.contains("转出") || combined.contains("转给") -> "转账"
             combined.contains("自动续费") || combined.contains("自动扣费") || combined.contains("代扣") || combined.contains("扣费凭证") -> "自动扣费"
             combined.contains("免密") -> "免密支付"
             channel == BillRecord.CHANNEL_BANK -> "银行/短信"
@@ -523,11 +533,14 @@ object BillCaptureDispatcher {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val shownPendingId = AtomicReference<String?>(null)
+    private var pendingFallbackRunnable: Runnable? = null
 
     fun markConfirmShown(pendingId: String?) {
         if (!pendingId.isNullOrEmpty()) {
             shownPendingId.set(pendingId)
         }
+        pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingFallbackRunnable = null
         BillOverlayBanner.dismiss()
     }
 
@@ -615,9 +628,11 @@ object BillCaptureDispatcher {
                     amountCents, merchant, "已暂存并拉起模式A浮窗（$sourceTag）"
                 )
             )
-            // 1.2 秒存活回执检测：若小米澎湃 OS 静默拦截了后台 startActivity，自动补弹系统级悬浮条 + 通知
+            // 0.7 秒存活回执检测：若小米澎湃 OS 静默拦截了后台 startActivity，自动补弹系统级悬浮条 + 通知
             if (!forcePopup) {
-                mainHandler.postDelayed({
+                pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                val r = Runnable {
+                    pendingFallbackRunnable = null
                     if (shownPendingId.get() != pending.id) {
                         if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
                             BillOverlayBanner.show(app, pending, intent)
@@ -630,7 +645,9 @@ object BillCaptureDispatcher {
                             )
                         )
                     }
-                }, 1200L)
+                }
+                pendingFallbackRunnable = r
+                mainHandler.postDelayed(r, 700L)
             }
         } else {
             if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
@@ -696,13 +713,31 @@ object BillCaptureDispatcher {
     }
 }
 
-/** 主力捕获服务：监听微信、支付宝与可选银行/短信支出通知（支持折叠消息逐行读取） */
+/** 主力捕获服务：监听微信、支付宝与可选银行/短信支出通知（支持折叠消息逐行读取 + 掉线自愈重连） */
 class BillNotificationListener : NotificationListenerService() {
+
+    private val cachedPrefs by lazy { BillPrefs(applicationContext) }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        runCatching { BillScreenshotObserver.ensureRegistered(applicationContext) }
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        // Android 7+ 官方自愈重连，降低小米澎湃 OS 长期后台后通知监听假死概率
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching {
+                requestRebind(ComponentName(this, BillNotificationListener::class.java))
+            }
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
         val app = applicationContext
-        val prefs = BillPrefs(app)
+        val prefs = cachedPrefs
         if (!prefs.autoCaptureEnabled) return
 
         val resolvedChannel = BillTextParser.resolveChannel(pkg, prefs) ?: return
@@ -717,6 +752,19 @@ class BillNotificationListener : NotificationListenerService() {
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
             ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
             .orEmpty()
+
+        // 严格隐私隔离：微信通道仅允许「微信支付 / 服务通知」等支付系统通知进入解析与日志，绝不读取或记录好友/群聊消息！
+        if (pkg == BillTextParser.PKG_WECHAT) {
+            val isSystemPaySender = title.contains("微信支付") ||
+                title.contains("服务通知") ||
+                subText.contains("微信支付") ||
+                subText.contains("服务通知") ||
+                text.contains("微信支付") ||
+                text.contains("支付凭证") ||
+                text.contains("扣费凭证") ||
+                textLines.any { it.contains("微信支付") || it.contains("支付凭证") || it.contains("扣费凭证") }
+            if (!isSystemPaySender) return
+        }
 
         val raw = buildString {
             append(title)
@@ -735,11 +783,10 @@ class BillNotificationListener : NotificationListenerService() {
             prefs = prefs
         )
         if (parsed == null) {
-            // 放宽诊断日志范围，便于排查微信/支付宝/银行新式自动扣费文案
             val hasMoneyHint = raw.contains("支付") || raw.contains("付款") || raw.contains("支出") ||
                 raw.contains("扣费") || raw.contains("扣款") || raw.contains("扣除") ||
                 raw.contains("代扣") || raw.contains("续费") || raw.contains("免密") ||
-                raw.contains("消费") || raw.contains("¥") || raw.contains("￥") || raw.contains("元")
+                raw.contains("转账") || raw.contains("消费") || raw.contains("¥") || raw.contains("￥")
             if (hasMoneyHint) {
                 BillRepo.get(app).appendCaptureLog(
                     BillCaptureLogEntry(
@@ -764,39 +811,293 @@ class BillNotificationListener : NotificationListenerService() {
     }
 }
 
-/** 可选增强服务：无障碍读取微信/支付宝「支付成功」页面补全完整商户名与金额 */
+/** 无障碍页面识别服务：严格隔离聊天页 + 350ms 省电节流，仅识别微信/支付宝「支付成功页」与「好友转账完成页」 */
 class BillAccessibilityService : AccessibilityService() {
+
+    private val cachedPrefs by lazy { BillPrefs(applicationContext) }
+    private var currentActivityClass = ""
+    private var lastDiagLogAt = 0L
+    private var lastContentScanAt = 0L
+    private var lastDispatchedAt = 0L
+    private var lastA11yOcrAt = 0L
+
+    private val standaloneAmountRegex = Regex("^[¥￥]?\\s*([0-9]{1,7}(?:,[0-9]{3})*(?:\\.[0-9]{1,2}))\\s*元?$")
+    private val currencySymbolOnly = setOf("¥", "￥")
+    private val plainNumberRegex = Regex("^([0-9]{1,7}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)$")
+    private val waitReceiverRegex = Regex("待(.{1,20}?)确认收款")
+    private val transferToRegex = Regex("(?:转给|转账给)\\s*(.{1,20})")
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        cachedPrefs.a11yEnabled = true
+    }
+
+    override fun onDestroy() {
+        currentActivityClass = ""
+        super.onDestroy()
+    }
+
+    private fun isChatOrNonPaymentScreen(pkg: String, cls: String): Boolean {
+        if (cls.isEmpty()) return false
+        if (pkg == BillTextParser.PKG_WECHAT) {
+            return cls.contains("LauncherUI") ||
+                cls.contains("ChattingUI") ||
+                cls.contains("Conversation") ||
+                cls.contains("SnsTimeLineUI") ||
+                cls.contains("SnsComment") ||
+                cls.contains("RemittanceDetailUI") ||
+                (cls.contains("Chat") && !cls.contains("Remittance")) ||
+                cls.contains("ContactInfoUI") ||
+                cls.contains("FTSMainUI") ||
+                cls.contains("BizTimeLineUI") ||
+                cls.contains("FinderHomeUI") ||
+                cls.contains("WebViewUI")
+        }
+        return false
+    }
+
+    private fun isKnownPaymentResultActivity(pkg: String, cls: String): Boolean {
+        if (cls.isEmpty()) return false
+        return if (pkg == BillTextParser.PKG_WECHAT) {
+            cls.contains("Remittance") ||
+                cls.contains("Wallet") ||
+                cls.contains("UIPageFragmentActivity") ||
+                cls.contains("Flutter") ||
+                cls.contains("Pay") ||
+                cls.contains("Kinda")
+        } else {
+            cls.contains("MspContainer") ||
+                cls.contains("Transfer") ||
+                cls.contains("Pay") ||
+                cls.contains("Cashier") ||
+                cls.contains("NebulaActivity")
+        }
+    }
+
+    /** Android 11+ 微信自绘转账/支付页读不到文字节点时，直接在内存中做一次本地 OCR（绝不落盘、绝不碰聊天页） */
+    private fun triggerInMemoryOcrAssist(app: Context, shortCls: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val now = System.currentTimeMillis()
+        if (now - lastDispatchedAt < 8_000L || now - lastA11yOcrAt < 1_800L) return
+        lastA11yOcrAt = now
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                AppExecutors.bg,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBuf = screenshot.hardwareBuffer
+                        try {
+                            val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, screenshot.colorSpace) ?: return
+                            val softBmp = try {
+                                hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                hwBmp.recycle()
+                            } ?: return
+                            try {
+                                val parsed = BillOcrEngine.recognizeBitmapForBillSync(softBmp) ?: return
+                                lastDispatchedAt = System.currentTimeMillis()
+                                BillCaptureDispatcher.dispatch(
+                                    ctx = app,
+                                    source = "无障碍OCR",
+                                    channel = parsed.channel,
+                                    amountCents = parsed.amountCents,
+                                    merchant = parsed.merchant,
+                                    rawText = "[$shortCls] ${parsed.rawSnippet}".take(120),
+                                    sourceTag = parsed.sourceTag
+                                )
+                            } finally {
+                                softBmp.recycle()
+                            }
+                        } catch (t: Throwable) {
+                            AppLog.d(app, "bill_ocr", "无障碍内存OCR异常", t)
+                        } finally {
+                            runCatching { hwBuf.close() }
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        // 系统限频或安全窗（如输密码键盘）会返回失败，安全跳过即可
+                    }
+                }
+            )
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg != BillTextParser.PKG_WECHAT && pkg != BillTextParser.PKG_ALIPAY) return
+
+        // 仅在窗口切换事件中记录真实 Activity 类名（忽略系统控件/弹窗类）
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val cls = event.className?.toString().orEmpty()
+            if (cls.isNotEmpty() &&
+                !cls.startsWith("android.widget.") &&
+                !cls.startsWith("android.view.") &&
+                !cls.startsWith("androidx.") &&
+                (cls.contains(".ui.") || cls.endsWith("UI") || cls.endsWith("Activity"))
+            ) {
+                currentActivityClass = cls
+            }
+        }
+
         val app = applicationContext
-        val prefs = BillPrefs(app)
+        val prefs = cachedPrefs
         if (!prefs.autoCaptureEnabled || !prefs.a11yEnabled) return
+        if (pkg == BillTextParser.PKG_WECHAT && !prefs.listenWechat) return
+        if (pkg == BillTextParser.PKG_ALIPAY && !prefs.listenAlipay) return
+        // 灭屏状态直接跳过，零无效 CPU 唤醒
+        if (!Scheduler.isScreenOn(app)) return
 
-        val root = rootInActiveWindow ?: return
-        try {
-            val texts = ArrayList<String>(32)
-            collectTexts(root, texts, 0)
-            if (texts.isEmpty()) return
-            val hasPaySuccess = texts.any {
-                it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
+        // 严格隐私保护：聊天页/主页/朋友圈/历史详情页直接返回，绝不遍历节点、绝不读取聊天记录！
+        if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) return
+
+        val knownResultPage = isKnownPaymentResultActivity(pkg, currentActivityClass)
+        // 对于微信，如果还没切到已知支付/转账结果页且已识别出非支付页面，直接跳过
+        if (pkg == BillTextParser.PKG_WECHAT && currentActivityClass.isNotEmpty() && !knownResultPage) return
+
+        // 省电节流：刚捕获成功 6 秒冷却期内或 350ms 内高频内容刷新直接跳过节点遍历
+        val nowMs = System.currentTimeMillis()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (nowMs - lastDispatchedAt < 6_000L) return
+            if (nowMs - lastContentScanAt < 350L) return
+        }
+        lastContentScanAt = nowMs
+
+        val texts = ArrayList<String>(64)
+        val activeRoot = rootInActiveWindow
+        if (activeRoot != null) {
+            try {
+                collectTexts(activeRoot, texts, 0)
+            } finally {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    @Suppress("DEPRECATION")
+                    runCatching { activeRoot.recycle() }
+                }
             }
-            if (!hasPaySuccess) return
-            // 排除收款/退款页
-            if (texts.any { it.contains("收款成功") || it.contains("退款成功") || it.contains("转入成功") || it.contains("还款成功") }) {
-                return
+        }
+        // 兜底：若当前活动窗口节点过少（例如密码弹窗刚关闭瞬间焦点未切回），扫描同包名的交互窗口
+        if (texts.size < 3) {
+            val winList = runCatching { windows }.getOrNull().orEmpty()
+            for (win in winList) {
+                val r = win.root ?: continue
+                try {
+                    if (r.packageName?.toString() == pkg) {
+                        collectTexts(r, texts, 0)
+                    }
+                } finally {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        @Suppress("DEPRECATION")
+                        runCatching { r.recycle() }
+                    }
+                }
+            }
+        }
+        if (texts.isEmpty()) return
+
+        // 合并相邻拆分的「￥」+「50.00」节点，提升微信转账大字金额命中率
+        val mergedLines = ArrayList<String>(texts.size)
+        var i = 0
+        while (i < texts.size) {
+            val cur = texts[i]
+            if (cur in currencySymbolOnly && i + 1 < texts.size && plainNumberRegex.matches(texts[i + 1])) {
+                mergedLines.add("¥${texts[i + 1]}")
+                i += 2
+            } else {
+                mergedLines.add(cur)
+                i += 1
+            }
+        }
+        val joined = mergedLines.joinToString(" ")
+
+        // 1. 严格排除「别人转给你 / 历史详情 / 收款 / 退款 / 还款」页（注意：不排除「转账时间」，因为微信转账结果页本身会展示收据明细！）
+        val isIncomingOrHistory = mergedLines.any { line ->
+            line.contains("待你确认收款") ||
+                line.contains("请确认收款") ||
+                line == "确认收款" ||
+                line == "立即收钱" ||
+                line.contains("已收钱") ||
+                line.contains("已收款") ||
+                line.contains("收款成功") ||
+                line.contains("退款成功") ||
+                line.contains("转入成功") ||
+                line.contains("还款成功") ||
+                line.contains("已退还") ||
+                line.contains("提醒对方收款") ||
+                line.contains("重发通知") ||
+                line.contains("退还给对方") ||
+                line.contains("请输入支付密码") ||
+                line.contains("确认支付") ||
+                line == "立即支付"
+        }
+        if (isIncomingOrHistory) return
+
+        // 2. 判定是「支付成功页」还是「好友转账结果页」
+        val hasPaySuccess = mergedLines.any {
+            it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
+        }
+        val hasTransferMarker = mergedLines.any { line ->
+            line.contains("已转账") ||
+                line.contains("转账成功") ||
+                line.contains("待朋友确认收款") ||
+                line.contains("待对方确认收款") ||
+                line.contains("等待对方收款") ||
+                line.contains("已存入对方零钱") ||
+                (line.contains("待") && line.contains("确认收款") && !line.contains("待你")) ||
+                line.contains("已转出")
+        }
+        val hasDoneBtn = mergedLines.any { it == "完成" || it == "返回商家" || it == "我知道了" }
+        val hasOutgoingTransfer = hasTransferMarker && (knownResultPage || hasDoneBtn)
+        if (!hasPaySuccess && !hasOutgoingTransfer) {
+            // 若明确处于微信转账/支付结果容器页但文字节点为空或未识别出完成状态（如 Kinda/Flutter 自绘页），自动触发内存级本地 OCR 补全
+            if (knownResultPage && prefs.a11yOcrAssist && mergedLines.size < 12) {
+                val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "PayPage" }
+                triggerInMemoryOcrAssist(app, shortCls)
+            }
+            return
+        }
+
+        // 3. 提取金额：合并后正则优先，其次兜底独立两位小数节点
+        val cents = BillTextParser.extractAmountCents(joined)
+            ?: mergedLines.firstNotNullOfOrNull { line ->
+                val m = standaloneAmountRegex.matchEntire(line.trim()) ?: return@firstNotNullOfOrNull null
+                BillMoney.parseToCents(m.groupValues[1])
             }
 
-            val joined = texts.joinToString(" ")
-            val cents = BillTextParser.extractAmountCents(joined) ?: return
-            // 从页面节点里挑选最像商户名的短文本（过滤支付结果页固定 UI 噪声词）
+        val channel = if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY
+        if (cents == null) {
+            val now = System.currentTimeMillis()
+            if (now - lastDiagLogAt > 5_000L) {
+                lastDiagLogAt = now
+                val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "Unknown" }
+                BillRepo.get(app).appendCaptureLog(
+                    BillCaptureLogEntry(
+                        now, "无障碍", channel, "[$shortCls] ${joined.take(110)}",
+                        0L, "", "命中支付/转账页但未提取到金额"
+                    )
+                )
+            }
+            return
+        }
+
+        // 4. 提取商户名或转账对象
+        val merchant = if (hasOutgoingTransfer) {
+            val receiverFromWait = mergedLines.firstNotNullOfOrNull { line ->
+                waitReceiverRegex.find(line)?.groupValues?.getOrNull(1)?.trim()
+            }?.takeIf { it.isNotEmpty() && it != "朋友" && it != "对方" }
+            val receiverFromTo = mergedLines.firstNotNullOfOrNull { line ->
+                transferToRegex.find(line)?.groupValues?.getOrNull(1)?.trim()
+            }
+            val target = MerchantCleaner.clean(receiverFromWait ?: receiverFromTo)
+            if (target.isNotEmpty()) "转账·$target"
+            else if (channel == BillRecord.CHANNEL_WECHAT) "微信转账" else "支付宝转账"
+        } else {
             val uiNoise = setOf(
                 "微信", "支付宝", "微信支付", "付款方式", "支付方式", "支付详情",
-                "订单信息", "商品", "交易单号", "全部", "查看账单", "收款方备注", "账单详情"
+                "订单信息", "商品", "交易单号", "全部", "查看账单", "收款方备注", "账单详情", "完成"
             )
-            val merchant = texts.firstOrNull { line ->
+            mergedLines.firstOrNull { line ->
                 line.length in 2..28 &&
                     line !in uiNoise &&
                     !line.contains("支付成功") &&
@@ -812,27 +1113,27 @@ class BillAccessibilityService : AccessibilityService() {
                     !line.contains("￥") &&
                     !line.all { ch -> ch.isDigit() || ch == '.' || ch == ':' || ch == '-' || ch == ' ' }
             }?.let { MerchantCleaner.clean(it) }.orEmpty()
-
-            val channel = if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY
-            BillCaptureDispatcher.dispatch(
-                ctx = app,
-                source = "无障碍",
-                channel = channel,
-                amountCents = cents,
-                merchant = merchant,
-                rawText = joined.take(120)
-            )
-        } finally {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                @Suppress("DEPRECATION")
-                runCatching { root.recycle() }
-            }
         }
+
+        val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "PayPage" }
+        lastDispatchedAt = System.currentTimeMillis()
+        BillCaptureDispatcher.dispatch(
+            ctx = app,
+            source = "无障碍",
+            channel = channel,
+            amountCents = cents,
+            merchant = merchant,
+            rawText = "[$shortCls] ${mergedLines.take(6).joinToString(" ")}".take(120),
+            sourceTag = if (hasOutgoingTransfer) "转账" else "支付成功"
+        )
     }
 
     private fun collectTexts(node: AccessibilityNodeInfo?, out: MutableList<String>, depth: Int) {
-        if (node == null || depth > 14 || out.size >= 40) return
-        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        if (node == null || depth > 24 || out.size >= 90) return
+        val txt = node.text?.toString()?.trim().orEmpty()
+        if (txt.isNotEmpty()) out.add(txt)
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        if (desc.isNotEmpty() && desc != txt) out.add(desc)
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
             try {

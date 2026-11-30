@@ -12,9 +12,12 @@ android {
         applicationId = "com.pad8.wallpaper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "3.24"
+        versionCode = 43
+        versionName = "3.28"
         vectorDrawables { useSupportLibrary = true }
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -56,5 +59,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 }
 

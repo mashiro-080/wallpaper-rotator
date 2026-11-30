@@ -69,6 +69,18 @@ class MemoRepo private constructor(private val ctx: Context) {
         null
     }
 
+    private fun backupCorruptFile(f: File) {
+        try {
+            if (f.exists() && f.length() > 0L) {
+                val bak = File(f.parentFile, "${f.nameWithoutExtension}.corrupt.${System.currentTimeMillis()}.json")
+                f.copyTo(bak, overwrite = true)
+                AppLog.d(ctx, "memo", "检测到损坏文件 ${f.name}，已隔离备份至 ${bak.name}")
+            }
+        } catch (t: Throwable) {
+            // 忽略
+        }
+    }
+
     private fun writeJson(f: File, text: String) {
         val af = AtomicFile(f)
         var out: java.io.FileOutputStream? = null
@@ -118,6 +130,7 @@ class MemoRepo private constructor(private val ctx: Context) {
             }
             sortTodos(out)
         } catch (t: Throwable) {
+            backupCorruptFile(todosFile)
             emptyList()
         }
         todosCache = loaded
@@ -240,6 +253,7 @@ class MemoRepo private constructor(private val ctx: Context) {
             }
             out.sortedWith(compareByDescending<MemoNote> { it.pinned }.thenByDescending { it.updatedAt })
         } catch (t: Throwable) {
+            backupCorruptFile(memosFile)
             emptyList()
         }
         memosCache = loaded
@@ -334,6 +348,41 @@ class MemoRepo private constructor(private val ctx: Context) {
             target.delete()
             null
         }
+    }
+
+    @Synchronized
+    fun mergeImportedBackup(
+        mergedCats: List<MemoCategory>,
+        incomingTodos: List<TodoItem>,
+        incomingMemos: List<MemoNote>
+    ): Pair<Int, Int> {
+        if (mergedCats != loadCategories()) {
+            saveCategories(mergedCats)
+        }
+        val curTodos = loadTodos().toMutableList()
+        val todoIds = curTodos.map { it.id }.toHashSet()
+        var addedTodos = 0
+        incomingTodos.forEach { t ->
+            if (t.id.isNotBlank() && t.id !in todoIds) {
+                curTodos.add(t)
+                todoIds.add(t.id)
+                addedTodos++
+            }
+        }
+        if (addedTodos > 0) saveTodos(curTodos)
+
+        val curMemos = loadMemos().toMutableList()
+        val memoIds = curMemos.map { it.id }.toHashSet()
+        var addedMemos = 0
+        incomingMemos.forEach { m ->
+            if (m.id.isNotBlank() && m.id !in memoIds) {
+                curMemos.add(m)
+                memoIds.add(m.id)
+                addedMemos++
+            }
+        }
+        if (addedMemos > 0) saveMemos(curMemos)
+        return addedTodos to addedMemos
     }
 
     // ---------- 自定义分类 ----------

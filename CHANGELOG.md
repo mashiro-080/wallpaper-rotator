@@ -2,6 +2,45 @@
 
 版本号与 APK 的 `versionCode` 一一对应，打 tag 时用 `v3.6` 这种格式。
 
+## v3.28
+本地离线中文 OCR 识图记账（彻底攻克免 Root 微信转账）+ 备忘录一键高清长图与记事独立 ZIP 备份：
+- 集成纯本地离线中文 OCR 引擎（Google ML Kit Bundled Chinese，零联网、零隐私上传）：
+  - **截屏自动 OCR 识图记账**：监听系统截屏（零轮询零待机耗电），微信/支付宝转账页、支付成功页或账单详情一截屏即自动本地识别并写入「待确认支出」与触发浮窗确认
+  - **记账主界面「识图记账」**：支持免权限从相册单选/多选（最多 10 张）微信/支付宝截图批量本地 OCR 识别
+  - **微信转账无障碍深度修复**：解除此前过窄的 6 类名白名单限制（改为覆盖全部 `Remittance / Wallet / Pay / UIPageFragmentActivity / Flutter / Kinda` 容器，同时严格保持 `LauncherUI / ChattingUI / SnsTimeLineUI` 聊天页零读取），并在 Android 11+ 微信自绘页面无文字节点时自动触发内存级本地 OCR 补全（绝不落盘、不碰聊天）
+- **备忘录一键导出高清长图**：全屏备忘录顶部「更多 → 导出高清长图（存相册）」一键把标题、时间分类、正文、环形图/照片与大类明细渲染为 1080px 宽主题长图直接存入系统相册 `Pictures/VioletToolbox`
+- **记事独立 `.zip` 完整备份/导入**：设置页新增独立「记事数据备份」卡（与记账 JSON 备份严格分离），完整打包全部待办、图文备忘与附图 PNG，支持按 ID 无损合并迁移
+
+## v3.27
+全链路功耗优化与小米澎湃 OS 长期运行稳定性加固（10 项底层升级，零 UI 变动）：
+- 功耗优化（5 项）：
+  - 无障碍服务缓存配置、灭屏跳过、350ms 内容刷新防抖节流与 6 秒捕获后冷却，显著降低后台 CPU 唤醒
+  - 精确闹钟权限正常时，WorkManager 兜底延迟至 15 分钟并由成功切换覆盖，消除闹钟后 60 秒二次唤醒
+  - 壁纸小组件优先复用已裁壁纸缓存图，并去除点小组件切换时的双重解码刷新
+  - `Scheduler.ensure()` 记忆本次已排闹钟，切回前台不再重复写 AlarmManager / WorkManager 数据库
+  - `AppLog` 升级为单线程异步后台队列写盘，主线程零磁盘阻塞
+- 稳定性加固（5 项）：
+  - 新增 `VioletApp` 监听系统 `onTrimMemory`，退后台自动释放壁纸/备忘/小组件内存图片缓存，大幅压低后台 RSS、降低被澎湃 OS 查杀概率
+  - `BillNotificationListener` 新增 `onListenerDisconnected -> requestRebind` 掉线自愈重连
+  - 壁纸小组件按总像素 `<= 220,000`（`< 880KB`）精确封顶并及时回收 `Bitmap`，彻底避免 Binder 1MB `TransactionTooLargeException`
+  - 统一所有广播接收器与 `IdleSwitchJobService` 到共享有界线程池 `AppExecutors.bg`，`AlarmReceiver` WakeLock 收紧至 15 秒
+  - 记账与记事仓库新增损坏 JSON 自动隔离备份（`*.corrupt.*.json`），绝不静默覆盖清空历史数据
+
+## v3.26
+彻底隔离聊天隐私 + 修复微信 8.0+ 无障碍转账页面读取：
+- 严格隐私隔离（彻底杜绝读取/记录聊天内容）：
+  - `BillNotificationListener` 微信通道仅放行「微信支付 / 服务通知 / 支付凭证 / 扣费凭证」，任何普通好友/群聊通知在入口直接丢弃，绝不解析也绝不写入捕获日志
+  - `BillAccessibilityService` 按 Activity 类名严格屏蔽聊天页（`LauncherUI` / `ChattingUI` / `SnsTimeLineUI` / `RemittanceDetailUI`），只在真正的支付与转账结果页读取节点
+- 修复微信转账页识别不到：
+  - `bill_accessibility_config.xml` 补齐 `flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows`（解决微信 8.0+ Kinda/钱包页将文字节点标为非重要视图导致无障碍读不到的问题），并增加多窗口兜底扫描与相邻拆分 `￥`+数字节点合并
+  - 移除会误杀微信转账结果页收据明细的 `转账时间` 排除项，并将澎湃 OS 悬浮提示条兜底检测缩短至 0.7 秒
+
+## v3.25
+支持「微信 / 支付宝好友转账」自动识别与防误触精准过滤：
+- 微信/支付宝转账页面识别：升级 `BillAccessibilityService` 识别微信好友转账完成页（`待xxx确认收款` / `待朋友确认收款` / `已转账` / `转账成功` + `完成` 按钮，自动提取对方昵称为 `转账·xxx`），支持同时读取 `text` 与 `contentDescription` 并兼容 `￥` 与两位小数拆分成独立节点的布局
+- 精准排除误触发：严格过滤别人转给你（`待你确认收款` / `确认收款` / `已收钱`）及聊天记录里点开的历史转账详情页（带 `转账时间` / `提醒对方收款` 且无 `完成` 按钮），绝不误记收款或重复旧账
+- 通知解析同步扩充 `已转账 / 转账成功 / 转出 / 转给` 词库；默认开启 App 内无障碍开关并在系统服务连通时自动激活，设置页明确提示「微信/支付宝转账必开」及一键跳转入口
+
 ## v3.24
 自动扣费捕获全面增强 + 记账主界面「待确认支出」暂存区（彻底防漏账）：
 - 自动扣费与免密支付识别修复：扩充 `BillTextParser` 自动扣费词库（`扣费 / 扣除 / 代扣 / 自动续费 / 免密 / 实付 / 扣费凭证 / 扣费成功`）与金额/商户正则；新增读取微信折叠通知 `EXTRA_TEXT_LINES`（逐行扫描）与 `EXTRA_SUB_TEXT` / `tickerText`，解决自动扣费及多条合并消息识别不到的问题

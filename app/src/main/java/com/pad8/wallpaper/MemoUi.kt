@@ -57,6 +57,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -85,6 +86,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
@@ -316,13 +318,15 @@ private val EditorChevronDownIcon: ImageVector by lazy {
     }.build()
 }
 
-private object MemoThumbCache {
+internal object MemoThumbCache {
     val cache = object : LruCache<String, ImageBitmap>(
         (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(8 * 1024, 24 * 1024)
     ) {
         override fun sizeOf(key: String, value: ImageBitmap): Int =
             (value.asAndroidBitmap().byteCount / 1024).coerceAtLeast(1)
     }
+
+    fun evictAll() = cache.evictAll()
 }
 
 @Composable
@@ -786,7 +790,8 @@ fun MemoPage(
                         withContext(Dispatchers.IO) { repo.deleteMemo(target.id) }
                     }
                 }
-            }
+            },
+            onExportMessage = onShowMessage
         )
     }
 
@@ -1365,8 +1370,10 @@ internal fun MemoEditorDialog(
     defaultCategoryId: String,
     onDismiss: () -> Unit,
     onSave: (MemoNote) -> Unit,
-    onDelete: (() -> Unit)?
+    onDelete: (() -> Unit)?,
+    onExportMessage: (String) -> Unit = {}
 ) {
+    val ctx = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     var title by remember { mutableStateOf(initial?.title ?: "") }
     var content by remember { mutableStateOf(initial?.content ?: "") }
@@ -1380,6 +1387,17 @@ internal fun MemoEditorDialog(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var previewFile by remember { mutableStateOf<File?>(null) }
     var closed by remember { mutableStateOf(false) }
+    var exportingImg by remember { mutableStateOf(false) }
+    var editorBannerMsg by remember { mutableStateOf<String?>(null) }
+
+    val expBgArgb = MaterialTheme.colorScheme.background.toArgb()
+    val expCardArgb = MaterialTheme.colorScheme.surface.toArgb()
+    val expBorderArgb = MaterialTheme.colorScheme.outlineVariant.toArgb()
+    val expTitleArgb = MaterialTheme.colorScheme.onSurface.toArgb()
+    val expBodyArgb = MaterialTheme.colorScheme.onSurface.toArgb()
+    val expSubArgb = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
+    val expPriArgb = MaterialTheme.colorScheme.primary.toArgb()
+    val expChipBgArgb = MaterialTheme.colorScheme.primaryContainer.toArgb()
 
     val openedAt = remember(initial?.id) { initial?.updatedAt?.takeIf { it > 0L } ?: System.currentTimeMillis() }
     val charCount = remember(content, extraContent) {
@@ -1559,6 +1577,48 @@ internal fun MemoEditorDialog(
                             onDismissRequest = { showMoreMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text(if (exportingImg) "正在导出高清长图…" else "导出高清长图（存相册）") },
+                                enabled = !exportingImg && (title.isNotBlank() || content.isNotBlank() || extraContent.isNotBlank() || images.isNotEmpty()),
+                                onClick = {
+                                    showMoreMenu = false
+                                    exportingImg = true
+                                    val draft = MemoNote(
+                                        id = initial?.id ?: "",
+                                        title = title.trim(),
+                                        content = content.trim(),
+                                        extraContent = extraContent.trim(),
+                                        pinned = pinned,
+                                        categoryId = catId,
+                                        images = images,
+                                        updatedAt = openedAt
+                                    )
+                                    val catName = currentCatName
+                                    val timeStr = formatMemoEditorTime(openedAt)
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            MemoLongImageExporter.exportToGallery(
+                                                ctx = ctx,
+                                                note = draft,
+                                                repo = repo,
+                                                categoryName = catName,
+                                                timeLabel = timeStr,
+                                                bgArgb = expBgArgb,
+                                                cardArgb = expCardArgb,
+                                                borderArgb = expBorderArgb,
+                                                titleArgb = expTitleArgb,
+                                                bodyArgb = expBodyArgb,
+                                                subArgb = expSubArgb,
+                                                primaryArgb = expPriArgb,
+                                                chipBgArgb = expChipBgArgb
+                                            )
+                                        }
+                                        exportingImg = false
+                                        editorBannerMsg = res.second
+                                        onExportMessage(res.second)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text(if (pinned) "取消置顶" else "置顶备忘") },
                                 onClick = {
                                     pinned = !pinned
@@ -1621,6 +1681,30 @@ internal fun MemoEditorDialog(
                                 modifier = Modifier.size(19.dp)
                             )
                         }
+                    }
+                }
+
+                // 导出长图等即时反馈轻提示条（弹窗全屏状态下也能第一时间看见）
+                editorBannerMsg?.let { msg ->
+                    LaunchedEffect(msg) {
+                        kotlinx.coroutines.delay(3200L)
+                        editorBannerMsg = null
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = if (wide) 36.dp else 18.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { editorBannerMsg = null }
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
                     }
                 }
 
@@ -2198,6 +2282,93 @@ fun TodoWidgetSettingsCard() {
                             colors = memoChipColors()
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/** 放在「设置」页里的记事独立 .zip 备份卡（含待办 + 备忘录 + 全部附图，与记账备份严格分离） */
+@Composable
+fun MemoBackupSettingsCard(onShowMessage: (String) -> Unit) {
+    val ctx = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+
+    val exportZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null && !busy) {
+            busy = true
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                            MemoBackupManager.exportZip(ctx, out)
+                        } ?: (false to "无法打开导出目标文件")
+                    }.getOrElse { false to "导出失败：${it.message}" }
+                }
+                busy = false
+                onShowMessage(res.second)
+            }
+        }
+    }
+
+    val importZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !busy) {
+            busy = true
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        ctx.contentResolver.openInputStream(uri)?.use { input ->
+                            MemoBackupManager.importZip(ctx, input)
+                        } ?: (false to "无法读取所选备份包")
+                    }.getOrElse { false to "导入失败：${it.message}" }
+                }
+                busy = false
+                onShowMessage(res.second)
+            }
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(22.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "记事数据独立备份（待办 + 备忘含附图）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "打包导出为独立 .zip（与记账 JSON 备份分开存放），方便手机与小米平板 8 离线互传；导入时按 ID 无损合并。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { exportZipLauncher.launch("violet_toolbox_memo_backup.zip") },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (busy) "处理中…" else "导出记事 (.zip)")
+                }
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = { importZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("导入记事 (.zip)")
                 }
             }
         }

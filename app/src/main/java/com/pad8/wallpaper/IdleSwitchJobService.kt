@@ -14,7 +14,7 @@ class IdleSwitchJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         val app = applicationContext
         AppLog.d(app, "idle", "设备进入空闲，开始补切换")
-        Thread {
+        AppExecutors.bg.execute {
             try {
                 Switcher.run(app, "空闲任务")
             } catch (t: Throwable) {
@@ -22,7 +22,7 @@ class IdleSwitchJobService : JobService() {
             } finally {
                 jobFinished(params, false)
             }
-        }.start()
+        }
         return true
     }
 

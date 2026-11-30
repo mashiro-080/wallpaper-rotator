@@ -12,6 +12,6 @@
     <string name="widget_desc_todo_4x2">横条宽卡待办，适合放桌面顶部或底部，不遮挡壁纸主体</string>
     <string name="widget_desc_todo_2x4">竖长侧栏待办，适合贴在平板/手机桌面左右两侧</string>
     <string name="bill_notif_label">Violet Toolbox · 自动记账监听</string>
-    <string name="bill_a11y_label">Violet Toolbox · 支付页识别（可选）</string>
-    <string name="bill_a11y_desc">仅用于识别微信与支付宝支付成功页面的金额与商户名，100% 本地存储，不联网上传任何信息。</string>
+    <string name="bill_a11y_label">Violet Toolbox · 支付与转账识别</string>
+    <string name="bill_a11y_desc">用于自动识别微信/支付宝支付成功页与好友转账完成页的金额与对象（微信转账不发通知，开启此项即可记账），100% 本地存储不联网。</string>
 </resources>
