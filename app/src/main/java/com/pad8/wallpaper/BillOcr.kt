@@ -56,10 +56,10 @@ object BillOcrEngine {
     )
 
     private val positiveAmountRegex = Regex("\\+\\s*[¥￥]?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?")
-    private val negativeAmountRegex = Regex("-\\s*[¥￥]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val currencyAmountRegex = Regex("[¥￥]\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val labelAmountRegex = Regex("(?:金额|实付|支付金额|扣费金额|转账金额|合计|总计|付款)[：:\\s]*[¥￥]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val standaloneDecimalRegex = Regex("^[-¥￥\\s]*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})\\s*元?$")
+    private val negativeAmountRegex = Regex("-\\s*[¥￥Y]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    private val currencyAmountRegex = Regex("(?:[¥￥]|(?<![A-Za-z])Y)\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    private val labelAmountRegex = Regex("(?:金额|实付|支付金额|扣费金额|转账金额|合计|总计|付款)[：:\\s]*[¥￥Y]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    private val standaloneDecimalRegex = Regex("^[-¥￥Y\\s]*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})\\s*元?$")
 
     private val waitReceiverRegex = Regex("待([^\\s，,。]{1,20}?)确认收款")
     private val transferToRegex = Regex("(?:转给|转账给|收款方|收款人|商户全称|商户名称|商品|扣费项目)[：:\\s]+([^\\n，,。]{1,28})")

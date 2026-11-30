@@ -61,7 +61,7 @@ data class PendingBill(
     val sourceTag: String = "自动捕获"
 )
 
-/** 最近 20 条通知/无障碍捕获诊断日志，方便在小米澎湃 OS 排查新文案 */
+/** 最近 30 条通知/无障碍/OCR 捕获诊断日志，方便在小米澎湃 OS 排查新文案 */
 data class BillCaptureLogEntry(
     val timestamp: Long,
     val source: String,       // "通知" | "无障碍" | "模拟"

@@ -363,7 +363,7 @@ private fun buildBarBuckets(
     }
 }
 
-/** 主入口：第 5 个独立导航 Tab「记账」 */
+/** 主入口：导航 Tab「记账」（流水、待确认暂存、本地 OCR 识图、统计图表与备忘录联动） */
 @Composable
 fun BillPage(
     wide: Boolean,
@@ -1210,7 +1210,7 @@ private fun BillTimelinePane(
                         Text("还没有账单记录", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "点右下角「+ 记一笔」，或开启自动监听在微信/支付宝付款后自动弹框记录",
+                            "点右下角「+ 记一笔」、顶部「识图记账」，或开启自动监听在微信/支付宝付款与转账后自动记录",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2777,21 +2777,38 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 color = MaterialTheme.colorScheme.primary
             )
             Text(
-                text = "微信/支付宝支出通知监听 + 可选无障碍增强 + 10 秒防重 + 商户记忆；模式 A 浮窗确认。",
+                text = "通知监听 + 无障碍转账识别 + 纯离线本地 OCR 识图 + 待确认防漏暂存；模式 A 浮窗与澎湃 OS 悬浮条双兜底。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // 权限一键检测与跳转
+            // 权限一键检测与常驻跳转（已开启也始终保留，方便随时重开或复查）
             BillPermRow(
-                title = "通知使用权（主力监听）",
+                title = "通知使用权（付款/自动扣费）",
                 ok = notifOk,
                 onClick = { BillPermissionHelper.openNotificationListenerSettings(ctx) }
             )
             BillPermRow(
-                title = "悬浮窗权限（模式 A 弹出）",
+                title = "悬浮窗权限（浮窗与悬浮条）",
                 ok = overlayOk,
                 onClick = { BillPermissionHelper.openOverlaySettings(ctx) }
+            )
+            BillPermRow(
+                title = "无障碍服务（微信/支付宝转账必开）",
+                ok = a11yOk,
+                onClick = { BillPermissionHelper.openAccessibilitySettings(ctx) }
+            )
+            BillPermRow(
+                title = "截屏读取权限（截屏自动 OCR）",
+                ok = mediaPermOk,
+                onClick = {
+                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Manifest.permission.READ_MEDIA_IMAGES
+                    } else {
+                        Manifest.permission.READ_EXTERNAL_STORAGE
+                    }
+                    mediaPermLauncher.launch(perm)
+                }
             )
             Row(
                 modifier = Modifier
@@ -2814,7 +2831,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 
             HorizontalDivider()
 
-            // 主开关 & 监听渠道 & 可选无障碍增强
+            // 主开关 & 监听渠道 & 本地 OCR 与无障碍增强
             BillSwitchRow("开启自动记账监听", "捕获瞬间先暂存至记账主界面，绝不丢账", autoCapture) {
                 autoCapture = it; prefs.autoCaptureEnabled = it
             }
@@ -2992,11 +3009,11 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 TextButton(onClick = { showLogDialog = true }) {
                     Text("捕获日志(${captureLogs.size})")
                 }
-                TextButton(onClick = { exportLauncher.launch("bizhi_bills_backup.json") }) {
-                    Text("导出备份")
+                TextButton(onClick = { exportLauncher.launch("violet_toolbox_bills_backup.json") }) {
+                    Text("导出账单备份")
                 }
                 TextButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }) {
-                    Text("导入备份")
+                    Text("导入账单备份")
                 }
             }
         }
@@ -3014,7 +3031,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
     if (showLogDialog) {
         val clipboard = LocalClipboardManager.current
         val logText = remember(captureLogs) {
-            if (captureLogs.isEmpty()) "暂无捕获记录。点击「模拟付款测试」或在微信/支付宝付款后再查看。"
+            if (captureLogs.isEmpty()) "暂无捕获记录。点击「模拟自动扣费」或在微信/支付宝付款、转账、截屏后再查看。"
             else captureLogs.joinToString("\n\n") { e ->
                 val t = billLogFmt.get()?.format(Date(e.timestamp)).orEmpty()
                 val amt = if (e.amountCents > 0L) BillMoney.format(e.amountCents) else "-"

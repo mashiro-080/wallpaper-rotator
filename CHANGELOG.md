@@ -2,6 +2,18 @@
 
 版本号与 APK 的 `versionCode` 一一对应，打 tag 时用 `v3.6` 这种格式。
 
+## v3.29
+深度修复微信转账无障碍捕获链路 + 系统悬浮条无障碍通道兜底 + 界面文案全面校对 + 移除 32 位旧库瘦身：
+- **微信转账深度修复（解决 4 处隐蔽逻辑断点）**：
+  - 修复 `BillAccessibilityService` 在 `texts.isEmpty()` 时过早 `return` 导致微信自绘转账页从未触发内存级本地 OCR 的断点
+  - 改为 **260ms 尾沿防抖扫描**，解决此前前沿节流丢弃转账结果页最终渲染帧的问题
+  - 修复 `currentActivityClass` 未覆盖 `com.tencent.kinda` / Dialog 类导致类名卡死在 `LauncherUI` 误屏蔽转账页的问题，并移除对未知非聊天支付类的静默拦截（聊天/朋友圈/历史详情页仍严格 100% 屏蔽）
+  - `BillOverlayBanner` 支持 `TYPE_APPLICATION_OVERLAY` 与无障碍专属 `TYPE_ACCESSIBILITY_OVERLAY` 双通道回退，彻底绕过澎湃 OS 弹窗限制；`BillOcrEngine` 增强对 OCR 将 `￥` 误识为 `Y` 的金额容错
+- **界面文案与权限入口全面更新**：
+  - 记账设置顶部常驻 5 项权限状态行（新增常驻「无障碍服务」与「截屏读取权限」，已开启也不再“消失”，随时可点进重开复查）
+  - 同步更新记账说明、空态引导、日志提示（「模拟自动扣费」）、备份文件名（`violet_toolbox_bills_backup.json`）及记事页副标题
+- **安装包瘦身**：移除 32 位老旧设备库 `armeabi-v7a`，仅保留现代 64 位 `arm64-v8a`，安装包直接减少约 **6.5 MB**
+
 ## v3.28
 本地离线中文 OCR 识图记账（彻底攻克免 Root 微信转账）+ 备忘录一键高清长图与记事独立 ZIP 备份：
 - 集成纯本地离线中文 OCR 引擎（Google ML Kit Bundled Chinese，零联网、零隐私上传）：

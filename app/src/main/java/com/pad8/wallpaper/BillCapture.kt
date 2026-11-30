@@ -30,6 +30,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicReference
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -347,15 +348,23 @@ object BillPermissionHelper {
 }
 
 /**
- * 系统级悬浮提示条（TYPE_APPLICATION_OVERLAY）：
+ * 系统级悬浮提示条（优先 TYPE_APPLICATION_OVERLAY，自动回退无障碍 TYPE_ACCESSIBILITY_OVERLAY）：
  * 专治小米澎湃 OS / Android 14+ 后台静默拦截 startActivity：
- * 只要授予了悬浮窗权限即 100% 必弹；点击「去记账」由用户主动触摸触发，系统 100% 放行打开完整分类抽屉。
+ * 只要授了悬浮窗或开启了无障碍即 100% 必弹；点「去记账」由用户主动触摸触发，系统 100% 放行打开完整分类抽屉。
  */
 object BillOverlayBanner {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var currentView: View? = null
     private var currentWm: WindowManager? = null
     private var autoHideRunnable: Runnable? = null
+    private var a11yServiceRef: WeakReference<AccessibilityService>? = null
+
+    fun attachAccessibilityService(service: AccessibilityService?) {
+        a11yServiceRef = if (service != null) WeakReference(service) else null
+    }
+
+    fun canShowOverlay(ctx: Context): Boolean =
+        BillPermissionHelper.canDrawOverlays(ctx) || a11yServiceRef?.get() != null
 
     fun dismiss() {
         mainHandler.post {
@@ -373,11 +382,24 @@ object BillOverlayBanner {
 
     fun show(ctx: Context, pending: PendingBill, confirmIntent: Intent) {
         val app = ctx.applicationContext
-        if (!BillPermissionHelper.canDrawOverlays(app)) return
+        val a11ySvc = a11yServiceRef?.get()
+        val hasAppOverlay = BillPermissionHelper.canDrawOverlays(app)
+        if (!hasAppOverlay && a11ySvc == null) return
+
         mainHandler.post {
             dismissSync()
             runCatching {
-                val wm = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@runCatching
+                // 优先使用 TYPE_APPLICATION_OVERLAY，若未授悬浮窗则无缝降级为无障碍专属 TYPE_ACCESSIBILITY_OVERLAY
+                val hostCtx: Context = if (hasAppOverlay) app else (a11ySvc ?: app)
+                val winType = when {
+                    hasAppOverlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    !hasAppOverlay && a11ySvc != null -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                    else -> {
+                        @Suppress("DEPRECATION")
+                        WindowManager.LayoutParams.TYPE_PHONE
+                    }
+                }
+                val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@runCatching
                 val density = app.resources.displayMetrics.density
                 fun dp(v: Int): Int = (v * density + 0.5f).toInt()
 
@@ -478,12 +500,6 @@ object BillOverlayBanner {
                 botRow.addView(goBtn)
                 root.addView(botRow)
 
-                val winType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                }
                 val maxW = (app.resources.displayMetrics.widthPixels - dp(24)).coerceAtMost(dp(460))
                 val lp = WindowManager.LayoutParams(
                     maxW,
@@ -519,7 +535,7 @@ object BillOverlayBanner {
     }
 }
 
-/** 捕获分发器：捕获瞬间先原子暂存，再尝试弹模式 A 确认抽屉；1.2 秒内若被澎湃 OS 拦截，自动补弹系统级悬浮提示条与顶部通知 */
+/** 捕获分发器：捕获瞬间先原子暂存，再尝试弹模式 A 确认抽屉；0.7 秒内若被澎湃 OS 拦截，自动补弹系统级悬浮提示条与顶部通知 */
 object BillCaptureDispatcher {
 
     private const val CHANNEL_ID = "bizhi_bill_capture"
@@ -634,7 +650,7 @@ object BillCaptureDispatcher {
                 val r = Runnable {
                     pendingFallbackRunnable = null
                     if (shownPendingId.get() != pending.id) {
-                        if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
+                        if (prefs.overlayBannerFallback && BillOverlayBanner.canShowOverlay(app)) {
                             BillOverlayBanner.show(app, pending, intent)
                         }
                         postFallbackNotification(app, pending, intent)
@@ -650,14 +666,14 @@ object BillCaptureDispatcher {
                 mainHandler.postDelayed(r, 700L)
             }
         } else {
-            if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
+            if (prefs.overlayBannerFallback && BillOverlayBanner.canShowOverlay(app)) {
                 BillOverlayBanner.show(app, pending, intent)
             }
             postFallbackNotification(app, pending, intent)
             repo.appendCaptureLog(
                 BillCaptureLogEntry(
                     now, source, channel, rawText.take(120),
-                    amountCents, merchant, "未授悬浮窗，已发顶部通知并暂存主界面"
+                    amountCents, merchant, "未授悬浮窗，已发悬浮条/顶部通知并暂存主界面"
                 )
             )
         }
@@ -811,13 +827,15 @@ class BillNotificationListener : NotificationListenerService() {
     }
 }
 
-/** 无障碍页面识别服务：严格隔离聊天页 + 350ms 省电节流，仅识别微信/支付宝「支付成功页」与「好友转账完成页」 */
+/** 无障碍页面识别服务：严格隔离聊天页 + 尾沿防抖扫描，精准识别微信/支付宝「支付成功页」与「好友转账完成页」 */
 class BillAccessibilityService : AccessibilityService() {
 
     private val cachedPrefs by lazy { BillPrefs(applicationContext) }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingScanRunnable: Runnable? = null
+    private var currentPkg = ""
     private var currentActivityClass = ""
     private var lastDiagLogAt = 0L
-    private var lastContentScanAt = 0L
     private var lastDispatchedAt = 0L
     private var lastA11yOcrAt = 0L
 
@@ -830,10 +848,15 @@ class BillAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         cachedPrefs.a11yEnabled = true
+        BillOverlayBanner.attachAccessibilityService(this)
     }
 
     override fun onDestroy() {
+        pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingScanRunnable = null
+        BillOverlayBanner.attachAccessibilityService(null)
         currentActivityClass = ""
+        currentPkg = ""
         super.onDestroy()
     }
 
@@ -864,7 +887,8 @@ class BillAccessibilityService : AccessibilityService() {
                 cls.contains("UIPageFragmentActivity") ||
                 cls.contains("Flutter") ||
                 cls.contains("Pay") ||
-                cls.contains("Kinda")
+                cls.contains("Kinda") ||
+                cls.contains("kinda")
         } else {
             cls.contains("MspContainer") ||
                 cls.contains("Transfer") ||
@@ -878,7 +902,7 @@ class BillAccessibilityService : AccessibilityService() {
     private fun triggerInMemoryOcrAssist(app: Context, shortCls: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         val now = System.currentTimeMillis()
-        if (now - lastDispatchedAt < 8_000L || now - lastA11yOcrAt < 1_800L) return
+        if (now - lastDispatchedAt < 8_000L || now - lastA11yOcrAt < 1_600L) return
         lastA11yOcrAt = now
         runCatching {
             takeScreenshot(
@@ -929,16 +953,18 @@ class BillAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg != BillTextParser.PKG_WECHAT && pkg != BillTextParser.PKG_ALIPAY) return
 
-        // 仅在窗口切换事件中记录真实 Activity 类名（忽略系统控件/弹窗类）
+        // 记录窗口切换到微信/支付宝内部任意真实类（涵盖 Kinda/Flutter/Dialog/UI/Activity），避免类名停留在 LauncherUI 导致误屏蔽！
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val cls = event.className?.toString().orEmpty()
             if (cls.isNotEmpty() &&
                 !cls.startsWith("android.widget.") &&
                 !cls.startsWith("android.view.") &&
                 !cls.startsWith("androidx.") &&
-                (cls.contains(".ui.") || cls.endsWith("UI") || cls.endsWith("Activity"))
+                (cls.startsWith("com.tencent.") || cls.startsWith("com.alipay.") || cls.startsWith("com.eg.android.") ||
+                    cls.endsWith("UI") || cls.endsWith("Activity") || cls.endsWith("Dialog"))
             ) {
                 currentActivityClass = cls
+                currentPkg = pkg
             }
         }
 
@@ -947,29 +973,45 @@ class BillAccessibilityService : AccessibilityService() {
         if (!prefs.autoCaptureEnabled || !prefs.a11yEnabled) return
         if (pkg == BillTextParser.PKG_WECHAT && !prefs.listenWechat) return
         if (pkg == BillTextParser.PKG_ALIPAY && !prefs.listenAlipay) return
-        // 灭屏状态直接跳过，零无效 CPU 唤醒
         if (!Scheduler.isScreenOn(app)) return
 
-        // 严格隐私保护：聊天页/主页/朋友圈/历史详情页直接返回，绝不遍历节点、绝不读取聊天记录！
-        if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) return
-
-        val knownResultPage = isKnownPaymentResultActivity(pkg, currentActivityClass)
-        // 对于微信，如果还没切到已知支付/转账结果页且已识别出非支付页面，直接跳过
-        if (pkg == BillTextParser.PKG_WECHAT && currentActivityClass.isNotEmpty() && !knownResultPage) return
-
-        // 省电节流：刚捕获成功 6 秒冷却期内或 350ms 内高频内容刷新直接跳过节点遍历
-        val nowMs = System.currentTimeMillis()
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            if (nowMs - lastDispatchedAt < 6_000L) return
-            if (nowMs - lastContentScanAt < 350L) return
+        // 严格隐私保护：聊天页/主页/朋友圈/历史详情页直接取消待扫描任务并返回，绝不遍历节点、绝不读取聊天记录！
+        if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) {
+            pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingScanRunnable = null
+            return
         }
-        lastContentScanAt = nowMs
+
+        // 刚捕获成功后的 6 秒冷却期内直接跳过
+        if (System.currentTimeMillis() - lastDispatchedAt < 6_000L) return
+
+        // 尾沿防抖（260ms）：确保页面加载动画完全结束后必扫最后稳定帧，既省电又不漏帧！
+        pendingScanRunnable?.let { mainHandler.removeCallbacks(it) }
+        val targetPkg = pkg
+        val targetCls = currentActivityClass
+        val r = Runnable {
+            pendingScanRunnable = null
+            performWindowScan(app, prefs, targetPkg, targetCls)
+        }
+        pendingScanRunnable = r
+        mainHandler.postDelayed(r, 260L)
+    }
+
+    private fun performWindowScan(app: Context, prefs: BillPrefs, pkg: String, clsSnapshot: String) {
+        if (!Scheduler.isScreenOn(app)) return
+        if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) return
+        if (System.currentTimeMillis() - lastDispatchedAt < 6_000L) return
+
+        val knownResultPage = isKnownPaymentResultActivity(pkg, clsSnapshot)
+        val shortCls = clsSnapshot.substringAfterLast('.').ifEmpty { "PayPage" }
 
         val texts = ArrayList<String>(64)
         val activeRoot = rootInActiveWindow
         if (activeRoot != null) {
             try {
-                collectTexts(activeRoot, texts, 0)
+                if (activeRoot.packageName?.toString() == pkg) {
+                    collectTexts(activeRoot, texts, 0)
+                }
             } finally {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                     @Suppress("DEPRECATION")
@@ -977,7 +1019,7 @@ class BillAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        // 兜底：若当前活动窗口节点过少（例如密码弹窗刚关闭瞬间焦点未切回），扫描同包名的交互窗口
+        // 兜底：若当前活动窗口节点过少（例如密码弹窗刚关闭瞬间焦点未切回），扫描同包名交互窗口
         if (texts.size < 3) {
             val winList = runCatching { windows }.getOrNull().orEmpty()
             for (win in winList) {
@@ -994,7 +1036,14 @@ class BillAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        if (texts.isEmpty()) return
+
+        // 关键修复：若微信自绘转账/支付页读出 0 个文字节点，不再提前 return，直接走内存级本地 OCR！
+        if (texts.isEmpty()) {
+            if (knownResultPage && prefs.a11yOcrAssist) {
+                triggerInMemoryOcrAssist(app, shortCls)
+            }
+            return
+        }
 
         // 合并相邻拆分的「￥」+「50.00」节点，提升微信转账大字金额命中率
         val mergedLines = ArrayList<String>(texts.size)
@@ -1011,7 +1060,7 @@ class BillAccessibilityService : AccessibilityService() {
         }
         val joined = mergedLines.joinToString(" ")
 
-        // 1. 严格排除「别人转给你 / 历史详情 / 收款 / 退款 / 还款」页（注意：不排除「转账时间」，因为微信转账结果页本身会展示收据明细！）
+        // 1. 严格排除「别人转给你 / 历史详情 / 收款 / 退款 / 输密码确认前」页
         val isIncomingOrHistory = mergedLines.any { line ->
             line.contains("待你确认收款") ||
                 line.contains("请确认收款") ||
@@ -1028,8 +1077,9 @@ class BillAccessibilityService : AccessibilityService() {
                 line.contains("重发通知") ||
                 line.contains("退还给对方") ||
                 line.contains("请输入支付密码") ||
-                line.contains("确认支付") ||
-                line == "立即支付"
+                line.contains("验证指纹") ||
+                line == "立即支付" ||
+                line == "确认支付"
         }
         if (isIncomingOrHistory) return
 
@@ -1050,15 +1100,13 @@ class BillAccessibilityService : AccessibilityService() {
         val hasDoneBtn = mergedLines.any { it == "完成" || it == "返回商家" || it == "我知道了" }
         val hasOutgoingTransfer = hasTransferMarker && (knownResultPage || hasDoneBtn)
         if (!hasPaySuccess && !hasOutgoingTransfer) {
-            // 若明确处于微信转账/支付结果容器页但文字节点为空或未识别出完成状态（如 Kinda/Flutter 自绘页），自动触发内存级本地 OCR 补全
-            if (knownResultPage && prefs.a11yOcrAssist && mergedLines.size < 12) {
-                val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "PayPage" }
+            if (knownResultPage && prefs.a11yOcrAssist && mergedLines.size < 16) {
                 triggerInMemoryOcrAssist(app, shortCls)
             }
             return
         }
 
-        // 3. 提取金额：合并后正则优先，其次兜底独立两位小数节点
+        // 3. 提取金额：合并后正则优先，其次兜底独立两位小数节点；若仍无金额则在已知结果页触发内存 OCR
         val cents = BillTextParser.extractAmountCents(joined)
             ?: mergedLines.firstNotNullOfOrNull { line ->
                 val m = standaloneAmountRegex.matchEntire(line.trim()) ?: return@firstNotNullOfOrNull null
@@ -1067,14 +1115,16 @@ class BillAccessibilityService : AccessibilityService() {
 
         val channel = if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY
         if (cents == null) {
+            if (knownResultPage && prefs.a11yOcrAssist) {
+                triggerInMemoryOcrAssist(app, shortCls)
+            }
             val now = System.currentTimeMillis()
             if (now - lastDiagLogAt > 5_000L) {
                 lastDiagLogAt = now
-                val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "Unknown" }
                 BillRepo.get(app).appendCaptureLog(
                     BillCaptureLogEntry(
                         now, "无障碍", channel, "[$shortCls] ${joined.take(110)}",
-                        0L, "", "命中支付/转账页但未提取到金额"
+                        0L, "", "命中支付/转账页但未提取到金额（已尝试内存OCR）"
                     )
                 )
             }
@@ -1115,7 +1165,6 @@ class BillAccessibilityService : AccessibilityService() {
             }?.let { MerchantCleaner.clean(it) }.orEmpty()
         }
 
-        val shortCls = currentActivityClass.substringAfterLast('.').ifEmpty { "PayPage" }
         lastDispatchedAt = System.currentTimeMillis()
         BillCaptureDispatcher.dispatch(
             ctx = app,

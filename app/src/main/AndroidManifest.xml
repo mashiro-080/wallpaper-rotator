@@ -146,7 +146,7 @@
             </intent-filter>
         </service>
 
-        <!-- 可选无障碍精准识别服务（仅监听微信/支付宝支付成功页） -->
+        <!-- 无障碍支付与好友转账页面识别服务（严格隔离聊天页） -->
         <service
             android:name=".BillAccessibilityService"
             android:exported="true"

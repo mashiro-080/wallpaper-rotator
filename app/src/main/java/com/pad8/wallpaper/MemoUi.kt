@@ -480,7 +480,7 @@ fun MemoPage(
                 HubReturnButton(onClick = onReturnHub)
             }
             Text(
-                text = "待办自动同步桌面小组件 · 支持图文备忘",
+                text = "待办同步桌面小组件 · 全屏图文备忘与长图导出",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
