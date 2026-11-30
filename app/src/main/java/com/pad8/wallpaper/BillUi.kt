@@ -2845,7 +2845,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 BillSwitchRow("监听短信 / 银行卡 / 云闪付 / 小米钱包", "可选开关（默认关闭）· 覆盖银行卡自动代扣", listenBankSms) {
                     listenBankSms = it; prefs.listenBankSms = it
                 }
-                BillSwitchRow("澎湃 OS 悬浮提示条兜底", "后台大抽屉被拦截时 0.7 秒内弹系统级悬浮条", overlayBannerFallback) {
+                BillSwitchRow("澎湃 OS 悬浮提示条兜底", "大抽屉被拦截或被支付页/小程序覆盖时自动重拉并弹系统悬浮条", overlayBannerFallback) {
                     overlayBannerFallback = it; prefs.overlayBannerFallback = it
                 }
                 BillSwitchRow(

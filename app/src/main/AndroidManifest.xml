@@ -124,13 +124,12 @@
             android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
 
-        <!-- 微信/支付宝付款后弹出的模式 A 独立记账确认卡片（空任务栈，不拉起主 App） -->
+        <!-- 微信/支付宝付款后弹出的模式 A 独立记账确认卡片（空任务栈，不拉起主 App；移除 noHistory 防止主扫跳转支付结果页/商户小程序时被系统瞬间销毁） -->
         <activity
             android:name=".BillQuickConfirmActivity"
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleInstance"
-            android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
             android:windowSoftInputMode="stateHidden|adjustResize" />

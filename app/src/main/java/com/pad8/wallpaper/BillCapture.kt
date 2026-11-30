@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -388,137 +389,154 @@ object BillOverlayBanner {
 
         mainHandler.post {
             dismissSync()
-            runCatching {
-                // 优先使用 TYPE_APPLICATION_OVERLAY，若未授悬浮窗则无缝降级为无障碍专属 TYPE_ACCESSIBILITY_OVERLAY
-                val hostCtx: Context = if (hasAppOverlay) app else (a11ySvc ?: app)
-                val winType = when {
-                    hasAppOverlay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    !hasAppOverlay && a11ySvc != null -> WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-                    else -> {
-                        @Suppress("DEPRECATION")
-                        WindowManager.LayoutParams.TYPE_PHONE
-                    }
-                }
-                val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@runCatching
-                val density = app.resources.displayMetrics.density
-                fun dp(v: Int): Int = (v * density + 0.5f).toInt()
-
-                val root = LinearLayout(app).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                    background = GradientDrawable().apply {
-                        setColor(0xFFFCFAFF.toInt())
-                        cornerRadius = dp(20).toFloat()
-                        setStroke(dp(1), 0xFFB89FEB.toInt())
-                    }
-                    elevation = dp(8).toFloat()
-                }
-
-                // 顶行：渠道标签 + 暂存提示
-                val topRow = LinearLayout(app).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val chBgColor = when (pending.channel) {
-                    BillRecord.CHANNEL_WECHAT -> 0xFFE6F9EE.toInt()
-                    BillRecord.CHANNEL_ALIPAY -> 0xFFE8F2FF.toInt()
-                    else -> 0xFFFFF1E6.toInt()
-                }
-                val chFgColor = when (pending.channel) {
-                    BillRecord.CHANNEL_WECHAT -> 0xFF07C160.toInt()
-                    BillRecord.CHANNEL_ALIPAY -> 0xFF1677FF.toInt()
-                    else -> 0xFFE07B24.toInt()
-                }
-                val badge = TextView(app).apply {
-                    text = "${BillMoney.channelLabel(pending.channel)} · ${pending.sourceTag}"
-                    setTextColor(chFgColor)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setTypeface(null, Typeface.BOLD)
-                    setPadding(dp(8), dp(3), dp(8), dp(3))
-                    background = GradientDrawable().apply {
-                        setColor(chBgColor)
-                        cornerRadius = dp(10).toFloat()
-                    }
-                }
-                val subHint = TextView(app).apply {
-                    text = "  已暂存至记账主界面"
-                    setTextColor(0xFF666078.toInt())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                }
-                topRow.addView(badge)
-                topRow.addView(subHint)
-                root.addView(topRow)
-
-                // 底行：商户 + 金额 + 稍后记 / 去记账
-                val botRow = LinearLayout(app).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(8), 0, 0)
-                }
-                val titleTv = TextView(app).apply {
-                    val m = pending.merchant.ifBlank { "待确认支出" }
-                    text = "$m  -${BillMoney.format(pending.amountCents)}"
-                    setTextColor(0xFF1E1B29.toInt())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                    setTypeface(null, Typeface.BOLD)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val laterBtn = TextView(app).apply {
-                    text = "稍后记"
-                    setTextColor(0xFF666078.toInt())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setPadding(dp(12), dp(6), dp(12), dp(6))
-                    background = GradientDrawable().apply {
-                        setColor(0xFFECE6F6.toInt())
-                        cornerRadius = dp(14).toFloat()
-                    }
-                    setOnClickListener { dismiss() }
-                }
-                val spacer = View(app).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
-                }
-                val goBtn = TextView(app).apply {
-                    text = "去记账"
-                    setTextColor(0xFFFFFFFF.toInt())
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTypeface(null, Typeface.BOLD)
-                    setPadding(dp(14), dp(6), dp(14), dp(6))
-                    background = GradientDrawable().apply {
-                        setColor(0xFF6D4CC4.toInt())
-                        cornerRadius = dp(14).toFloat()
-                    }
-                    setOnClickListener {
-                        dismiss()
-                        runCatching { app.startActivity(confirmIntent) }
-                    }
-                }
-                botRow.addView(titleTv)
-                botRow.addView(laterBtn)
-                botRow.addView(spacer)
-                botRow.addView(goBtn)
-                root.addView(botRow)
-
-                val maxW = (app.resources.displayMetrics.widthPixels - dp(24)).coerceAtMost(dp(460))
-                val lp = WindowManager.LayoutParams(
-                    maxW,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    winType,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                    PixelFormat.TRANSLUCENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    y = dp(48)
-                }
-                wm.addView(root, lp)
-                currentView = root
-                currentWm = wm
-
-                val hide = Runnable { dismissSync() }
-                autoHideRunnable = hide
-                mainHandler.postDelayed(hide, 8_000L)
+            // 优先使用 TYPE_APPLICATION_OVERLAY，若挂载失败或未授悬浮窗则无缝降级为无障碍专属 TYPE_ACCESSIBILITY_OVERLAY
+            val primaryType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
             }
+            val shown = (hasAppOverlay && tryAttachOverlay(app, app, primaryType, pending, confirmIntent)) ||
+                (a11ySvc != null && tryAttachOverlay(app, a11ySvc, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, pending, confirmIntent))
+            if (!shown) {
+                AppLog.d(app, "bill_overlay", "悬浮提示条挂载失败（hasAppOverlay=$hasAppOverlay, hasA11y=${a11ySvc != null}）")
+            }
+        }
+    }
+
+    private fun tryAttachOverlay(
+        app: Context,
+        hostCtx: Context,
+        winType: Int,
+        pending: PendingBill,
+        confirmIntent: Intent
+    ): Boolean {
+        return try {
+            val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
+            val density = app.resources.displayMetrics.density
+            fun dp(v: Int): Int = (v * density + 0.5f).toInt()
+
+            val root = LinearLayout(hostCtx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(0xFFFCFAFF.toInt())
+                    cornerRadius = dp(20).toFloat()
+                    setStroke(dp(1), 0xFFB89FEB.toInt())
+                }
+                elevation = dp(8).toFloat()
+            }
+
+            // 顶行：渠道标签 + 暂存提示
+            val topRow = LinearLayout(hostCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val chBgColor = when (pending.channel) {
+                BillRecord.CHANNEL_WECHAT -> 0xFFE6F9EE.toInt()
+                BillRecord.CHANNEL_ALIPAY -> 0xFFE8F2FF.toInt()
+                else -> 0xFFFFF1E6.toInt()
+            }
+            val chFgColor = when (pending.channel) {
+                BillRecord.CHANNEL_WECHAT -> 0xFF07C160.toInt()
+                BillRecord.CHANNEL_ALIPAY -> 0xFF1677FF.toInt()
+                else -> 0xFFE07B24.toInt()
+            }
+            val badge = TextView(hostCtx).apply {
+                text = "${BillMoney.channelLabel(pending.channel)} · ${pending.sourceTag}"
+                setTextColor(chFgColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(chBgColor)
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+            val subHint = TextView(hostCtx).apply {
+                text = "  已暂存至记账主界面"
+                setTextColor(0xFF666078.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+            topRow.addView(badge)
+            topRow.addView(subHint)
+            root.addView(topRow)
+
+            // 底行：商户 + 金额 + 稍后记 / 去记账
+            val botRow = LinearLayout(hostCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            val titleTv = TextView(hostCtx).apply {
+                val m = pending.merchant.ifBlank { "待确认支出" }
+                text = "$m  -${BillMoney.format(pending.amountCents)}"
+                setTextColor(0xFF1E1B29.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val laterBtn = TextView(hostCtx).apply {
+                text = "稍后记"
+                setTextColor(0xFF666078.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(0xFFECE6F6.toInt())
+                    cornerRadius = dp(14).toFloat()
+                }
+                setOnClickListener { dismiss() }
+            }
+            val spacer = View(hostCtx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+            }
+            val goBtn = TextView(hostCtx).apply {
+                text = "去记账"
+                setTextColor(0xFFFFFFFF.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(0xFF6D4CC4.toInt())
+                    cornerRadius = dp(14).toFloat()
+                }
+                setOnClickListener {
+                    dismiss()
+                    runCatching { app.startActivity(confirmIntent) }
+                }
+            }
+            botRow.addView(titleTv)
+            botRow.addView(laterBtn)
+            botRow.addView(spacer)
+            botRow.addView(goBtn)
+            root.addView(botRow)
+
+            val maxW = (app.resources.displayMetrics.widthPixels - dp(24)).coerceAtMost(dp(460))
+            val lp = WindowManager.LayoutParams(
+                maxW,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                winType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(48)
+            }
+            wm.addView(root, lp)
+            currentView = root
+            currentWm = wm
+
+            val hide = Runnable { dismissSync() }
+            autoHideRunnable = hide
+            mainHandler.postDelayed(hide, 8_000L)
+            true
+        } catch (t: Throwable) {
+            AppLog.d(app, "bill_overlay", "悬浮条挂载异常(winType=$winType)", t)
+            false
         }
     }
 
@@ -535,10 +553,16 @@ object BillOverlayBanner {
     }
 }
 
-/** 捕获分发器：捕获瞬间先原子暂存，再尝试弹模式 A 确认抽屉；0.7 秒内若被澎湃 OS 拦截，自动补弹系统级悬浮提示条与顶部通知 */
+/** 捕获分发器：捕获瞬间先原子暂存，主线程错峰拉起模式 A 抽屉，支持防覆盖自动重拉 + 系统级悬浮条/通知兜底 */
 object BillCaptureDispatcher {
 
     private const val CHANNEL_ID = "bizhi_bill_capture"
+    private const val NOTIF_SETTLE_DELAY_MS = 550L
+    private const val A11Y_SETTLE_DELAY_MS = 220L
+    private const val OCR_SETTLE_DELAY_MS = 150L
+    private const val FALLBACK_WATCHDOG_MS = 950L
+    private const val BURY_RETRY_DELAY_MS = 450L
+
     const val EXTRA_PENDING_ID = "bill_pending_id"
     const val EXTRA_CHANNEL = "bill_channel"
     const val EXTRA_AMOUNT_CENTS = "bill_amount_cents"
@@ -547,17 +571,78 @@ object BillCaptureDispatcher {
     const val EXTRA_SOURCE_TAG = "bill_source_tag"
     const val EXTRA_IS_SIM = "bill_is_sim"
 
+    private data class ActiveDispatch(
+        val pending: PendingBill,
+        val intent: Intent,
+        val source: String,
+        val rawText: String,
+        val forcePopup: Boolean,
+        var retryCount: Int = 0
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val shownPendingId = AtomicReference<String?>(null)
+    private var activeDispatch: ActiveDispatch? = null
+    private var pendingLaunchRunnable: Runnable? = null
     private var pendingFallbackRunnable: Runnable? = null
 
+    /** 仅在确认卡片已稳定停留在前台（>=350ms）后调用，避免闪现 50ms 被支付结果页盖掉就误取消兜底 */
     fun markConfirmShown(pendingId: String?) {
-        if (!pendingId.isNullOrEmpty()) {
-            shownPendingId.set(pendingId)
+        mainHandler.post {
+            if (!pendingId.isNullOrEmpty()) {
+                shownPendingId.set(pendingId)
+            }
+            if (activeDispatch?.pending?.id == pendingId) {
+                pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingFallbackRunnable = null
+            }
+            BillOverlayBanner.dismiss()
         }
-        pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingFallbackRunnable = null
-        BillOverlayBanner.dismiss()
+    }
+
+    /**
+     * 主扫支付专项自救：确认卡片弹出不足 1.8 秒即被微信/支付宝的支付结果页或商户小程序强行覆盖时触发。
+     * 先等待 450ms 让对方页面完全站稳后自动重拉一次；若仍被覆盖或拦截，则立即弹出系统级悬浮提示条 + 通知。
+     */
+    fun onConfirmBuriedEarly(ctx: Context, pendingId: String?) {
+        if (pendingId.isNullOrEmpty()) return
+        val app = ctx.applicationContext
+        mainHandler.post {
+            val active = activeDispatch ?: return@post
+            if (active.pending.id != pendingId || active.forcePopup) return@post
+
+            pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingLaunchRunnable = null
+            pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingFallbackRunnable = null
+
+            val prefs = BillPrefs(app)
+            if (active.retryCount < 1 && BillPermissionHelper.canDrawOverlays(app)) {
+                active.retryCount += 1
+                if (shownPendingId.get() == pendingId) {
+                    shownPendingId.set(null)
+                }
+                BillRepo.get(app).appendCaptureLog(
+                    BillCaptureLogEntry(
+                        System.currentTimeMillis(),
+                        active.source,
+                        active.pending.channel,
+                        active.rawText.take(120),
+                        active.pending.amountCents,
+                        active.pending.merchant,
+                        "浮窗被支付结果页/小程序覆盖，0.45秒后自动重拉"
+                    )
+                )
+                scheduleLaunchOnMain(app, active, prefs, BURY_RETRY_DELAY_MS, isRetry = true)
+            } else {
+                triggerOverlayAndNotificationFallback(
+                    app = app,
+                    active = active,
+                    prefs = prefs,
+                    logMsg = "浮窗二次拉起仍被覆盖，已弹系统悬浮条/通知并暂存主界面"
+                )
+            }
+        }
     }
 
     fun buildConfirmIntent(
@@ -629,54 +714,140 @@ object BillCaptureDispatcher {
             isSim = forcePopup
         )
 
-        var attempted = false
-        if (forcePopup || BillPermissionHelper.canDrawOverlays(app)) {
-            attempted = runCatching {
-                app.startActivity(intent)
-                true
-            }.getOrDefault(false)
+        val active = ActiveDispatch(
+            pending = pending,
+            intent = intent,
+            source = source,
+            rawText = rawText,
+            forcePopup = forcePopup
+        )
+
+        // 主扫付款时通知常先于微信关闭密码窗、跳转支付成功页/商户小程序 100~450ms 到达；
+        // 在主线程错峰 550ms 后拉起，让微信先完成页面切换，避免确认抽屉被瞬间覆盖或被安全窗拦截
+        val delayMs = when {
+            forcePopup -> 0L
+            source == "通知" -> NOTIF_SETTLE_DELAY_MS
+            source == "无障碍" || source == "无障碍OCR" -> A11Y_SETTLE_DELAY_MS
+            else -> OCR_SETTLE_DELAY_MS
         }
 
-        if (attempted) {
-            repo.appendCaptureLog(
-                BillCaptureLogEntry(
-                    now, source, channel, rawText.take(120),
-                    amountCents, merchant, "已暂存并拉起模式A浮窗（$sourceTag）"
+        mainHandler.post {
+            pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingLaunchRunnable = null
+            pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingFallbackRunnable = null
+            activeDispatch = active
+            shownPendingId.set(null)
+
+            if (forcePopup || BillPermissionHelper.canDrawOverlays(app)) {
+                scheduleLaunchOnMain(app, active, prefs, delayMs, isRetry = false)
+            } else {
+                triggerOverlayAndNotificationFallback(
+                    app = app,
+                    active = active,
+                    prefs = prefs,
+                    logMsg = "未授悬浮窗，已发悬浮条/顶部通知并暂存主界面"
                 )
-            )
-            // 0.7 秒存活回执检测：若小米澎湃 OS 静默拦截了后台 startActivity，自动补弹系统级悬浮条 + 通知
-            if (!forcePopup) {
-                pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-                val r = Runnable {
-                    pendingFallbackRunnable = null
-                    if (shownPendingId.get() != pending.id) {
-                        if (prefs.overlayBannerFallback && BillOverlayBanner.canShowOverlay(app)) {
-                            BillOverlayBanner.show(app, pending, intent)
-                        }
-                        postFallbackNotification(app, pending, intent)
-                        repo.appendCaptureLog(
-                            BillCaptureLogEntry(
-                                System.currentTimeMillis(), source, channel, rawText.take(120),
-                                amountCents, merchant, "大抽屉被后台拦截，已弹系统悬浮条/通知并暂存主界面"
-                            )
-                        )
-                    }
-                }
-                pendingFallbackRunnable = r
-                mainHandler.postDelayed(r, 700L)
             }
-        } else {
-            if (prefs.overlayBannerFallback && BillOverlayBanner.canShowOverlay(app)) {
-                BillOverlayBanner.show(app, pending, intent)
-            }
-            postFallbackNotification(app, pending, intent)
-            repo.appendCaptureLog(
-                BillCaptureLogEntry(
-                    now, source, channel, rawText.take(120),
-                    amountCents, merchant, "未授悬浮窗，已发悬浮条/顶部通知并暂存主界面"
-                )
-            )
         }
+    }
+
+    private fun scheduleLaunchOnMain(
+        app: Context,
+        active: ActiveDispatch,
+        prefs: BillPrefs,
+        delayMs: Long,
+        isRetry: Boolean
+    ) {
+        val launchTask = Runnable {
+            pendingLaunchRunnable = null
+            if (activeDispatch?.pending?.id != active.pending.id) return@Runnable
+
+            val attempted = runCatching {
+                app.startActivity(active.intent)
+                true
+            }.getOrElse { t ->
+                AppLog.d(app, "bill", "拉起模式A浮窗异常", t)
+                false
+            }
+
+            if (attempted) {
+                if (!isRetry) {
+                    BillRepo.get(app).appendCaptureLog(
+                        BillCaptureLogEntry(
+                            System.currentTimeMillis(),
+                            active.source,
+                            active.pending.channel,
+                            active.rawText.take(120),
+                            active.pending.amountCents,
+                            active.pending.merchant,
+                            "已暂存并拉起模式A浮窗（${active.pending.sourceTag}）"
+                        )
+                    )
+                }
+                if (!active.forcePopup) {
+                    armFallbackWatchdogOnMain(app, active, prefs)
+                }
+            } else {
+                triggerOverlayAndNotificationFallback(
+                    app = app,
+                    active = active,
+                    prefs = prefs,
+                    logMsg = "模式A浮窗拉起失败，已弹系统悬浮条/通知并暂存主界面"
+                )
+            }
+        }
+        pendingLaunchRunnable = launchTask
+        if (delayMs <= 0L) {
+            launchTask.run()
+        } else {
+            mainHandler.postDelayed(launchTask, delayMs)
+        }
+    }
+
+    private fun armFallbackWatchdogOnMain(
+        app: Context,
+        active: ActiveDispatch,
+        prefs: BillPrefs
+    ) {
+        pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingFallbackRunnable = null
+            if (activeDispatch?.pending?.id != active.pending.id) return@Runnable
+            if (shownPendingId.get() != active.pending.id) {
+                triggerOverlayAndNotificationFallback(
+                    app = app,
+                    active = active,
+                    prefs = prefs,
+                    logMsg = "大抽屉被后台拦截或未站稳前台，已弹系统悬浮条/通知并暂存主界面"
+                )
+            }
+        }
+        pendingFallbackRunnable = r
+        mainHandler.postDelayed(r, FALLBACK_WATCHDOG_MS)
+    }
+
+    private fun triggerOverlayAndNotificationFallback(
+        app: Context,
+        active: ActiveDispatch,
+        prefs: BillPrefs,
+        logMsg: String
+    ) {
+        if (prefs.overlayBannerFallback && BillOverlayBanner.canShowOverlay(app)) {
+            BillOverlayBanner.show(app, active.pending, active.intent)
+        }
+        postFallbackNotification(app, active.pending, active.intent)
+        BillRepo.get(app).appendCaptureLog(
+            BillCaptureLogEntry(
+                System.currentTimeMillis(),
+                active.source,
+                active.pending.channel,
+                active.rawText.take(120),
+                active.pending.amountCents,
+                active.pending.merchant,
+                logMsg
+            )
+        )
     }
 
     private fun postFallbackNotification(
@@ -1220,8 +1391,19 @@ class BillQuickConfirmActivity : ComponentActivity() {
         val isSim: Boolean
     )
 
+    private companion object {
+        private const val STABLE_VISIBLE_MS = 350L
+        private const val EARLY_BURY_WINDOW_MS = 1_800L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var seq = 0L
     private val payloadState = mutableStateOf<ConfirmPayload?>(null)
+    private var resumedAt = 0L
+    private var isResumedNow = false
+    private var userClosed = false
+    private var hasUserInteracted = false
+    private var stableConfirmRunnable: Runnable? = null
 
     private fun parsePayload(src: Intent?): ConfirmPayload {
         seq += 1L
@@ -1237,9 +1419,29 @@ class BillQuickConfirmActivity : ComponentActivity() {
         )
     }
 
+    private fun cancelStableConfirm() {
+        stableConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        stableConfirmRunnable = null
+    }
+
+    private fun scheduleStableConfirm(pendingId: String?) {
+        cancelStableConfirm()
+        if (pendingId.isNullOrEmpty()) return
+        val r = Runnable {
+            stableConfirmRunnable = null
+            if (isResumedNow && !isFinishing && !isDestroyed && payloadState.value?.pendingId == pendingId) {
+                BillCaptureDispatcher.markConfirmShown(pendingId)
+            }
+        }
+        stableConfirmRunnable = r
+        mainHandler.postDelayed(r, STABLE_VISIBLE_MS)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ThemeHolder.load(applicationContext)
+        userClosed = false
+        hasUserInteracted = false
         payloadState.value = parsePayload(intent)
 
         setContent {
@@ -1255,7 +1457,11 @@ class BillQuickConfirmActivity : ComponentActivity() {
                             originalTimestamp = p.timestamp,
                             sourceTag = p.sourceTag,
                             isSim = p.isSim,
-                            onDone = { finishAndRemoveTask() }
+                            onDone = {
+                                userClosed = true
+                                cancelStableConfirm()
+                                finishAndRemoveTask()
+                            }
                         )
                     }
                 }
@@ -1263,18 +1469,56 @@ class BillQuickConfirmActivity : ComponentActivity() {
         }
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        hasUserInteracted = true
+    }
+
     override fun onResume() {
         super.onResume()
-        BillCaptureDispatcher.markConfirmShown(payloadState.value?.pendingId)
+        isResumedNow = true
+        resumedAt = SystemClock.elapsedRealtime()
+        scheduleStableConfirm(payloadState.value?.pendingId)
+    }
+
+    override fun onPause() {
+        isResumedNow = false
+        cancelStableConfirm()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!userClosed && !isFinishing && !isChangingConfigurations) {
+            val p = payloadState.value
+            val visibleMs = SystemClock.elapsedRealtime() - resumedAt
+            userClosed = true
+            cancelStableConfirm()
+            // 若用户尚未交互且弹出不足 1.8 秒即被退至后台（主扫时被微信支付成功页/商户小程序强行覆盖），立即触发自动重拉/悬浮条兜底
+            if (p != null && !p.isSim && !hasUserInteracted && visibleMs < EARLY_BURY_WINDOW_MS && Scheduler.isScreenOn(applicationContext)) {
+                BillCaptureDispatcher.onConfirmBuriedEarly(applicationContext, p.pendingId)
+            }
+            finishAndRemoveTask()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         ThemeHolder.load(applicationContext)
+        userClosed = false
+        hasUserInteracted = false
         val next = parsePayload(intent)
         payloadState.value = next
-        BillCaptureDispatcher.markConfirmShown(next.pendingId)
+        resumedAt = SystemClock.elapsedRealtime()
+        if (isResumedNow) {
+            scheduleStableConfirm(next.pendingId)
+        }
+    }
+
+    override fun onDestroy() {
+        cancelStableConfirm()
+        super.onDestroy()
     }
 }
 
