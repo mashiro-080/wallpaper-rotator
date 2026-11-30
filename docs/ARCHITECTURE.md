@@ -1,6 +1,6 @@
 # 架构说明
 
-给后续维护 / 回档用的速查文档（同步至 **v3.30**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
+给后续维护 / 回档用的速查文档（同步至 **v3.37**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
 
 ## 模块划分
 
@@ -63,22 +63,21 @@ WorkManager(兜底 +15min/60s) ┼→ Switcher.run(来源)
                                           └─ Scheduler.afterSwitch()（算下一次 + 去重排闹钟）
 ```
 
-### 2. 自动记账捕获与防覆盖弹窗链路
+### 2. 自动记账捕获与极速直弹链路
 
 ```
-BillNotificationListener（微信系统支付通知 / 支付宝 / 可选银行短信）──┐
-BillAccessibilityService（260ms 尾沿防抖 + 自绘页内存 OCR，屏蔽聊天页）┼→ BillDeduplicator（10s 防重）
-BillScreenshotObserver / 相册「识图记账」（纯离线 ML Kit 中文 OCR） ──┘       │
-                                                                             ▼
-                                                            0ms 原子写入 bill_pending.json
-                                                                             │
-                                                 主线程错峰拉起（通知 550ms / 无障碍 220ms / OCR 150ms）
-                                                                             ▼
-                                                       BillQuickConfirmActivity（独立空任务栈）
-                                                        ├─ 稳定前台 >= 350ms → 取消兜底，正常分类入账
-                                                        ├─ 未交互 < 1.8s 被支付结果页/小程序覆盖 → 450ms 后自动重拉一次
-                                                        └─ 仍被拦截/覆盖 → BillOverlayBanner（TYPE_APPLICATION_OVERLAY
-                                                                          失败自动回退 TYPE_ACCESSIBILITY_OVERLAY）+ 高优先级通知
+BillNotificationListener（微信系统支付通知 + 120s 折叠指纹防重 / 支付宝 / 可选银行短信）──┐
+BillAccessibilityService（120ms 首帧 + 3次重试 + FLAG_SECURE 守候 + 960px 预热内存 OCR）┼→ BillDeduplicator（5s 跨通道 + 12h 转账时间指纹）
+BillScreenshotObserver / 相册「识图记账」（纯离线 ML Kit 中文 OCR，380ms 极速响应）     ──┘       │
+                                                                                                   ▼
+                                                                                  0ms 原子写入 bill_pending.json
+                                                                                                   │
+                                                  在线无障碍上下文直拉（无障碍/OCR 0ms、通知 180ms、无进场动画）
+                                                                                                   ▼
+                                                                           BillQuickConfirmActivity（独立空任务栈 + 原子消费锁）
+                                                                            ├─ 稳定前台 >= 350ms → 取消兜底，入账即自动撤销通知
+                                                                            ├─ 未交互 < 1.8s 被支付结果页/小程序覆盖 → 220ms 自动重拉
+                                                                            └─ 650ms 仍被拦截 → BillOverlayBanner 双通道悬浮条 + 单槽位通知
 ```
 
 ## 关键设计决定

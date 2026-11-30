@@ -119,34 +119,65 @@ object BillMoney {
 object MerchantCleaner {
     private val trailingParens = Regex("\\s*[（(][^()（）]{1,24}[）)]\\s*$")
     private val multiSpace = Regex("\\s+")
+    private val outerParensOnly = Regex("^[（(]\\s*([^()（）]{1,24})\\s*[）)]$")
 
     fun clean(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
         var s = raw.trim()
+        // 若整体仅被一对括号包裹（如 OCR 识别出的「（**蕾）」），剥去外层括号保留内部有效名
+        outerParensOnly.matchEntire(s)?.groupValues?.getOrNull(1)?.let { inner ->
+            s = inner.trim()
+        }
         // 连续剥离末尾门店括号，避免双层括号残留
         repeat(2) {
             val next = s.replace(trailingParens, "").trim()
-            if (next.isNotEmpty()) s = next
+            if (next.isNotEmpty() && next.any { it.isLetterOrDigit() }) s = next
         }
         s = s.replace(multiSpace, " ").trim()
+        // 过滤纯符号/星号噪声（如 OCR 误识出的「(**)」或「**」）
+        if (!s.any { it.isLetterOrDigit() }) return ""
         return s.take(36)
     }
 }
 
-/** 10 秒防重引擎：同渠道 + 同金额在 10 秒内只触发一次，防止通知与无障碍或重复推送记重 */
+/** 跨通道防重引擎：同渠道与跨渠道统一 5 秒防重 + 转账详情 12 小时时间指纹防重，兼顾不重弹与连续快速付款 */
 object BillDeduplicator {
-    private const val WINDOW_MS = 10_000L
+    private const val SAME_CHANNEL_WINDOW_MS = 5_000L
+    private const val CROSS_CHANNEL_WINDOW_MS = 5_000L
+    private const val DETAIL_FINGERPRINT_WINDOW_MS = 12L * 60L * 60L * 1000L // 12 小时内同一笔转账时间指纹不重复触发
     private data class Entry(val channel: String, val amountCents: Long, val time: Long)
     private val recent = ArrayDeque<Entry>()
+    private val detailFingerprints = LinkedHashMap<String, Long>()
 
     @Synchronized
-    fun shouldAccept(channel: String, amountCents: Long, now: Long = System.currentTimeMillis()): Boolean {
-        while (recent.isNotEmpty() && now - recent.first().time > WINDOW_MS) {
+    fun shouldAccept(
+        channel: String,
+        amountCents: Long,
+        detailKey: String = "",
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        while (recent.isNotEmpty() && now - recent.first().time > SAME_CHANNEL_WINDOW_MS) {
             recent.removeFirst()
         }
-        val dup = recent.any { it.channel == channel && it.amountCents == amountCents && (now - it.time) <= WINDOW_MS }
+        if (detailKey.isNotEmpty()) {
+            val it = detailFingerprints.entries.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().value > DETAIL_FINGERPRINT_WINDOW_MS) it.remove()
+            }
+            val fpKey = "$channel|$amountCents|$detailKey"
+            if (fpKey in detailFingerprints) return false
+        }
+        val dup = recent.any { e ->
+            e.amountCents == amountCents && (
+                (e.channel == channel && (now - e.time) <= SAME_CHANNEL_WINDOW_MS) ||
+                    (e.channel != channel && (now - e.time) <= CROSS_CHANNEL_WINDOW_MS)
+                )
+        }
         if (dup) return false
         recent.addLast(Entry(channel, amountCents, now))
+        if (detailKey.isNotEmpty()) {
+            detailFingerprints["$channel|$amountCents|$detailKey"] = now
+        }
         return true
     }
 }
@@ -289,8 +320,7 @@ class BillRepo private constructor(private val ctx: Context) {
         val cur = loadPendingBills()
         if (!allowDuplicate) {
             val dup = cur.firstOrNull {
-                it.channel == channel && it.amountCents == amountCents &&
-                    kotlin.math.abs(timestamp - it.timestamp) <= 30_000L
+                it.amountCents == amountCents && kotlin.math.abs(timestamp - it.timestamp) <= 5_000L
             }
             if (dup != null) return dup
         }
@@ -316,16 +346,40 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
+    fun isPendingStillOpen(id: String): Boolean {
+        if (id.isEmpty()) return true
+        return loadPendingBills().any { it.id == id }
+    }
+
+    /** 原子消费待确认条目：若仍在池中则移除并返回 true；若已被其他弹窗/通知入账则返回 false，彻底杜绝同一笔多次入账 */
+    @Synchronized
+    fun consumePendingBill(id: String): Boolean {
+        if (id.isEmpty()) return true
+        val cur = loadPendingBills()
+        val next = cur.filterNot { it.id == id }
+        if (next.size == cur.size) return false
+        savePendingLocked(next)
+        BillCaptureDispatcher.onPendingResolved(ctx, id)
+        return true
+    }
+
+    @Synchronized
     fun removePendingBill(id: String) {
         if (id.isEmpty()) return
         val cur = loadPendingBills()
         val next = cur.filterNot { it.id == id }
-        if (next.size != cur.size) savePendingLocked(next)
+        if (next.size != cur.size) {
+            savePendingLocked(next)
+            BillCaptureDispatcher.onPendingResolved(ctx, id)
+        }
     }
 
     @Synchronized
     fun clearPendingBills() {
-        if (loadPendingBills().isNotEmpty()) savePendingLocked(emptyList())
+        if (loadPendingBills().isNotEmpty()) {
+            savePendingLocked(emptyList())
+            BillCaptureDispatcher.onPendingResolved(ctx, null)
+        }
     }
 
     // ---------- 多账本 ----------
@@ -1025,7 +1079,7 @@ class BillPrefs(ctx: Context) {
         get() = sp.getString("timeoutAction", TIMEOUT_PENDING) ?: TIMEOUT_PENDING
         set(v) { sp.edit().putString("timeoutAction", v).apply() }
 
-    /** 澎湃 OS 后台拦截大抽屉时，0.7 秒内弹出系统级悬浮提示条兜底（默认开启） */
+    /** 澎湃 OS 后台拦截大抽屉时，0.65 秒内弹出系统级悬浮提示条兜底（默认开启） */
     var overlayBannerFallback: Boolean
         get() = sp.getBoolean("overlayBannerFallback", true)
         set(v) { sp.edit().putBoolean("overlayBannerFallback", v).apply() }

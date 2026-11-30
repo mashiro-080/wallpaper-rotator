@@ -78,7 +78,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -2699,6 +2699,10 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
     var notifOk by remember { mutableStateOf(BillPermissionHelper.isNotificationListenerEnabled(ctx)) }
     var overlayOk by remember { mutableStateOf(BillPermissionHelper.canDrawOverlays(ctx)) }
     var a11yOk by remember { mutableStateOf(BillPermissionHelper.isAccessibilityEnabled(ctx)) }
+    var a11yAlive by remember { mutableStateOf(BillAccessibilityService.isServiceAlive) }
+    var a11yShotOk by remember {
+        mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.R || BillAccessibilityService.hasScreenshotCapability)
+    }
 
     var showCatManager by remember { mutableStateOf(false) }
     var showLogDialog by remember { mutableStateOf(false) }
@@ -2719,6 +2723,8 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 notifOk = BillPermissionHelper.isNotificationListenerEnabled(ctx)
                 overlayOk = BillPermissionHelper.canDrawOverlays(ctx)
                 a11yOk = BillPermissionHelper.isAccessibilityEnabled(ctx)
+                a11yAlive = BillAccessibilityService.isServiceAlive
+                a11yShotOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || BillAccessibilityService.hasScreenshotCapability
                 mediaPermOk = BillScreenshotObserver.hasMediaReadPermission(ctx)
                 if (mediaPermOk && screenshotOcr) BillScreenshotObserver.ensureRegistered(ctx)
                 captureLogs = repo.getCaptureLogs()
@@ -2795,7 +2801,13 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
             )
             BillPermRow(
                 title = "无障碍服务（微信/支付宝转账必开）",
-                ok = a11yOk,
+                ok = a11yOk && a11yAlive && a11yShotOk,
+                statusText = when {
+                    !a11yOk -> "去授权 ›"
+                    !a11yAlive -> "已断连·请重开 ›"
+                    !a11yShotOk -> "请关一次再重开激活识图 ›"
+                    else -> "运行中（支持识图）"
+                },
                 onClick = { BillPermissionHelper.openAccessibilitySettings(ctx) }
             )
             BillPermRow(
@@ -3075,7 +3087,12 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 }
 
 @Composable
-private fun BillPermRow(title: String, ok: Boolean, onClick: () -> Unit) {
+private fun BillPermRow(
+    title: String,
+    ok: Boolean,
+    statusText: String? = null,
+    onClick: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3086,7 +3103,7 @@ private fun BillPermRow(title: String, ok: Boolean, onClick: () -> Unit) {
     ) {
         Text(title, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
         Text(
-            text = if (ok) "已开启" else "去授权 ›",
+            text = statusText ?: if (ok) "已开启" else "去授权 ›",
             style = MaterialTheme.typography.labelMedium,
             color = if (ok) Color(0xFF16A34A) else MaterialTheme.colorScheme.error
         )

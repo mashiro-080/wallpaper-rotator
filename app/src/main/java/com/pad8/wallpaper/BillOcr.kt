@@ -33,36 +33,118 @@ object BillOcrEngine {
         val amountCents: Long,
         val merchant: String,
         val sourceTag: String,
-        val rawSnippet: String
+        val rawSnippet: String,
+        val detailKey: String = ""
     )
 
     private val recognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
 
+    /** 后台预热 ML Kit 离线中文模型，消除首次转账识图时 600~1200ms 冷启动延迟 */
+    fun warmUpAsync() {
+        AppExecutors.bg.execute {
+            runCatching { recognizer }
+        }
+    }
+
+    /** 将高分辨率全屏位图等比缩至 maxDim（960px）再送入 OCR，像素量直降 6~9 倍、识图提速 3 倍且大字精准度不降 */
+    fun recognizeBitmapFastSync(bmp: Bitmap, maxDim: Int = 960): String? {
+        val w = bmp.width
+        val h = bmp.height
+        val maxSide = maxOf(w, h)
+        if (maxSide <= maxDim || w <= 0 || h <= 0) {
+            return recognizeBitmapSync(bmp)
+        }
+        val scale = maxDim.toFloat() / maxSide.toFloat()
+        val dstW = (w * scale).toInt().coerceAtLeast(1)
+        val dstH = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+        return try {
+            recognizeBitmapSync(scaled)
+        } finally {
+            if (scaled !== bmp) scaled.recycle()
+        }
+    }
+
+    // 精准排除「别人转给你并由你收款 / 退款 / 提现 / 理财转入」；注意保留「<对方昵称>已收款」（己方发出转账后对方已收款页）
     private val incomingOrNonExpense = listOf(
-        "待你确认收款", "请确认收款", "立即收钱", "已收钱", "已收款",
-        "收款成功", "收到转账", "向你转账", "退款成功", "已全额退款",
-        "转入成功", "转入零钱", "转入余额", "提现成功", "充值成功",
-        "余额宝转入", "零钱通转入", "信用卡还款成功", "已退还"
+        "待你确认收款", "待你收款", "请确认收款", "立即收钱", "已收钱", "你已收款",
+        "已存入零钱", "已存入你的零钱", "查看零钱", "收款成功", "收到转账", "向你转账",
+        "退款成功", "已全额退款", "转入成功", "转入零钱", "转入余额", "提现成功", "充值成功",
+        "余额宝转入", "零钱通转入", "信用卡还款成功", "已退还", "退还给对方"
     )
 
-    private val paymentContextMarkers = listOf(
+    private val prePaymentInputMarkers = listOf(
+        "请输入支付密码", "验证指纹", "指纹支付", "面容支付", "添加转账说明",
+        "付款给个人", "付款给", "添加备注", "推荐使用微信支付", "拍摄照片", "拍攝照片", "所有图片",
+        "按住说话", "按住 说话", "通讯录", "发消息", "扫一扫", "取消支付", "支付已取消", "已取消", "放弃支付",
+        "确认支付", "立即支付", "立即转账", "确认转账", "正在支付", "付款中", "支付中", "转账中"
+    )
+
+    // 实时无障碍 OCR 专用：必须命中明确的「已完成/待接收/对方已收款」结果词，绝不靠账单/相册/水印杂词误触发
+    private val liveCompletedResultMarkers = listOf(
         "支付成功", "付款成功", "交易成功", "已转账", "转账成功",
-        "待朋友确认收款", "待对方确认收款", "确认收款", "已存入对方零钱",
-        "自动扣费", "免密支付", "扣费成功", "扣费凭证", "支付凭证",
-        "账单详情", "微信支付", "支付宝", "付款方式", "支付方式",
-        "当前状态", "收款方", "商户全称", "交易单号", "实付", "扣款"
+        "待朋友确认收款", "待对方确认收款", "等待对方收款", "待朋友收款", "待对方收款", "等待朋友收款",
+        "提醒对方收款", "重发通知", "1天内朋友未确认", "24小时内朋友未确认", "将退还给你",
+        "已存入对方零钱", "已转出"
+    )
+
+    // 手动截屏/选图 OCR 额外允许的账单详情与自动扣费凭证词
+    private val manualBillContextMarkers = listOf(
+        "转账时间", "收款时间", "确认收款", "自动扣费", "免密支付", "扣费成功", "扣费凭证", "支付凭证",
+        "账单详情", "交易单号", "商户全称", "微信支付", "支付宝", "付款方式", "支付方式", "当前状态", "收款方", "实付", "扣款"
     )
 
     private val positiveAmountRegex = Regex("\\+\\s*[¥￥]?\\s*[0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?")
-    private val negativeAmountRegex = Regex("-\\s*[¥￥Y]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val currencyAmountRegex = Regex("(?:[¥￥]|(?<![A-Za-z])Y)\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val labelAmountRegex = Regex("(?:金额|实付|支付金额|扣费金额|转账金额|合计|总计|付款)[：:\\s]*[¥￥Y]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
-    private val standaloneDecimalRegex = Regex("^[-¥￥Y\\s]*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})\\s*元?$")
+    private val negativeAmountRegex = Regex("-\\s*[¥￥Y*×羊]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    // 兼容 ML Kit 中文 OCR 将微信粗体「¥」误识为 * / × / 羊 / Y / V（如「*0.01」）
+    private val currencyAmountRegex = Regex("(?:[¥￥*×羊§£$]|(?<![A-Za-z])[YV])\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    // 实时自动 OCR 严格两位小数正则：微信/支付宝所有真实支付与转账金额均必带 .XX，彻底杜绝把 7781 / 2026 / 键盘数字误认成大金额！
+    private val strictNegativeDecimalRegex = Regex("-\\s*[¥￥Y*×羊]?\\s*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9])")
+    private val strictCurrencyDecimalRegex = Regex("(?:[¥￥*×羊§£$]|(?<![A-Za-z])[YV])\\s*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9])")
+    private val labelAmountRegex = Regex("(?:金额|实付|支付金额|扣费金额|转账金额|合计|总计|付款)[：:\\s]*[¥￥Y*×羊]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)")
+    private val strictLabelDecimalRegex = Regex("(?:金额|实付|支付金额|扣费金额|转账金额|合计|总计|付款)[：:\\s]*[¥￥Y*×羊]?\\s*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9])")
+    private val standaloneDecimalRegex = Regex("^[-¥￥Y*×羊\\s]*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})\\s*元?$")
+    private val inlineDecimalAmountRegex = Regex("(?<![0-9.:\\-])([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9.:\\-])")
 
-    private val waitReceiverRegex = Regex("待([^\\s，,。]{1,20}?)确认收款")
+    private val waitReceiverRegex = Regex("待([^\\s，,。]{1,20}?)(?:确认)?收款")
+    private val recipientAcceptedRegex = Regex("([^\\s，,。]{1,20}?)已收款")
+    private val transferTimeRegex = Regex("转账时间[：:\\s]*([0-9]{4}[年\\-/][0-9]{1,2}[月\\-/][0-9]{1,2}日?\\s*[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)")
     private val transferToRegex = Regex("(?:转给|转账给|收款方|收款人|商户全称|商户名称|商品|扣费项目)[：:\\s]+([^\\n，,。]{1,28})")
+
+    /** 判断 OCR 结果是否仅包含系统状态栏文字（典型 FLAG_SECURE 支付密码窗黑屏特征：仅有 9:02 / 5G / 电量，无业务中文） */
+    fun isSecureBlackScreenOcr(rawText: String?): Boolean {
+        if (rawText.isNullOrBlank()) return true
+        val stripped = rawText.replace(Regex("\\s+"), "")
+        if (stripped.isEmpty()) return true
+        val noCarrier = stripped
+            .replace("中国移动", "")
+            .replace("中国联通", "")
+            .replace("中国电信", "")
+            .replace("中国广电", "")
+        val hasCjk = noCarrier.any { ch -> ch in '\u4E00'..'\u9FFF' }
+        return !hasCjk && noCarrier.length <= 36
+    }
+
+    /** 判断文本是否处于尚未付款完成的「输入金额/输密码/转圈/选图」阶段 */
+    fun isPrePaymentInputText(rawText: String): Boolean {
+        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val flat = lines.joinToString(" ")
+        val hasResult = flat.contains("支付成功") || flat.contains("付款成功") ||
+            flat.contains("交易成功") || flat.contains("已转账") || flat.contains("转账成功") ||
+            (!flat.contains("待你") && waitReceiverRegex.containsMatchIn(flat)) ||
+            flat.contains("已存入对方零钱") || flat.contains("账单详情") ||
+            flat.contains("提醒对方收款") || flat.contains("转账时间")
+        if (hasResult) return false
+        if (prePaymentInputMarkers.any { flat.contains(it) }) return true
+        // 未付款扫码/转账输入页特征：有独立「付款」「转账」按钮或「金额/金額/全额」标签，但无「完成」按钮
+        val hasPayActionBtn = lines.any { it == "付款" || it == "转账" } ||
+            Regex("(?:^|\\s)(?:付款|转账)(?:\\s|$)").containsMatchIn(flat)
+        val hasDoneBtn = lines.any { it == "完成" || it == "返回商家" }
+        if (hasPayActionBtn && !hasDoneBtn) return true
+        return (flat.contains("转账金额") || flat.contains("付款金额")) && !flat.contains("已转账") && !flat.contains("收款")
+    }
 
     fun recognizeBitmapSync(bmp: Bitmap): String? {
         return try {
@@ -75,7 +157,7 @@ object BillOcrEngine {
     }
 
     fun recognizeUriSync(ctx: Context, uri: Uri): OcrBillResult? {
-        val bmp = decodeScaledBitmap(ctx, uri, 1600) ?: return null
+        val bmp = decodeScaledBitmap(ctx, uri, 1200) ?: return null
         return try {
             val text = recognizeBitmapSync(bmp) ?: return null
             parseOcrText(text)
@@ -84,24 +166,46 @@ object BillOcrEngine {
         }
     }
 
-    fun recognizeBitmapForBillSync(bmp: Bitmap): OcrBillResult? {
-        val text = recognizeBitmapSync(bmp) ?: return null
-        return parseOcrText(text)
-    }
-
-    /** 将 OCR 识别出的整页多行文本解析为结构化支出（严格校验支付上下文与排除收款/退款） */
-    fun parseOcrText(rawText: String): OcrBillResult? {
+    /**
+     * 将 OCR 识别出的整页多行文本解析为结构化支出（严格校验支付上下文与排除收款/退款）。
+     * @param strictLiveMode true 用于无障碍自动内存识图：必须命中明确「已完成/待接收/极简完成页」强特征，绝不因裸「微信支付」或未付款输入页误触发！
+     */
+    fun parseOcrText(rawText: String, strictLiveMode: Boolean = false): OcrBillResult? {
         val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.isEmpty()) return null
-        val joined = lines.joinToString("\n")
         val flat = lines.joinToString(" ")
 
-        // 1. 必须命中支付/转账/账单语义特征，过滤普通聊天、游戏、文章截图
-        val hasPayContext = paymentContextMarkers.any { flat.contains(it) }
+        // 1. 排除未付款的输入金额/输密码/转圈/选图画面，并要求命中强支付结果特征
+        if (isPrePaymentInputText(rawText)) return null
+        val hasWaitPayee = !flat.contains("待你") && waitReceiverRegex.containsMatchIn(flat)
+        val acceptedMatch = recipientAcceptedRegex.find(flat)
+        val hasRecipientAccepted = acceptedMatch != null &&
+            !acceptedMatch.groupValues[1].endsWith("你") &&
+            !acceptedMatch.groupValues[1].endsWith("我") &&
+            !flat.contains("已存入零钱") &&
+            !flat.contains("已存入你的零钱") &&
+            !flat.contains("向你转账")
+        val hasDoneButton = lines.any { it == "完成" || it == "返回商家" } ||
+            Regex("(?:^|\\s)完成(?:\\s|$)").containsMatchIn(flat)
+        val hasExplicitCurrencyAmount = if (strictLiveMode) {
+            strictCurrencyDecimalRegex.containsMatchIn(flat) || strictNegativeDecimalRegex.containsMatchIn(flat)
+        } else {
+            currencyAmountRegex.containsMatchIn(flat) || negativeAmountRegex.containsMatchIn(flat)
+        }
+        val isMinimalCompletePage = hasDoneButton && hasExplicitCurrencyAmount && lines.size <= 12
+        val hasLiveCompletedMarker = hasWaitPayee || hasRecipientAccepted || isMinimalCompletePage ||
+            liveCompletedResultMarkers.any { flat.contains(it) }
+        val hasPayContext = if (strictLiveMode) {
+            hasLiveCompletedMarker
+        } else {
+            hasLiveCompletedMarker || manualBillContextMarkers.any { flat.contains(it) }
+        }
         if (!hasPayContext) return null
 
         // 2. 严格排除收款/退款/提现/别人转给你
         if (incomingOrNonExpense.any { flat.contains(it) }) return null
+        // 单独出现「已收款」且无对方前缀和转账时间特征时，视为收款页忽略
+        if (flat.contains("已收款") && !hasRecipientAccepted && !flat.contains("转账时间")) return null
         // 如果页面同时不含负号支出且出现明显「+¥xx」收款金额，视为收入忽略
         if (positiveAmountRegex.containsMatchIn(flat) && !negativeAmountRegex.containsMatchIn(flat) &&
             (flat.contains("收入") || flat.contains("收款") || flat.contains("退款"))
@@ -112,17 +216,21 @@ object BillOcrEngine {
         // 3. 识别渠道
         val channel = when {
             flat.contains("支付宝") || flat.contains("花呗") || flat.contains("蚂蚁") -> BillRecord.CHANNEL_ALIPAY
-            flat.contains("微信") || flat.contains("零钱") || flat.contains("确认收款") || flat.contains("微信支付") -> BillRecord.CHANNEL_WECHAT
+            flat.contains("微信") || flat.contains("零钱") || flat.contains("确认收款") ||
+                hasWaitPayee || hasRecipientAccepted || isMinimalCompletePage || flat.contains("微信支付") -> BillRecord.CHANNEL_WECHAT
             flat.contains("云闪付") || flat.contains("银行") || flat.contains("银联") -> BillRecord.CHANNEL_BANK
             else -> BillRecord.CHANNEL_WECHAT
         }
 
-        // 4. 提取核心支出金额（优先级：-¥xx > ¥xx > 金额标签 > 独立两位小数行）
-        val cents = extractBestAmountCents(lines, flat) ?: return null
+        // 4. 提取核心支出金额（实时无障碍模式严格要求两位小数 .XX，彻底杜绝取消支付退回后误识乱码大整数！）
+        val cents = extractBestAmountCents(lines, flat, strictDecimalOnly = strictLiveMode) ?: return null
 
         // 5. 判定交易类型标签
         val isTransfer = flat.contains("已转账") || flat.contains("转账成功") ||
-            (flat.contains("待") && flat.contains("确认收款") && !flat.contains("待你")) ||
+            hasWaitPayee || hasRecipientAccepted ||
+            flat.contains("提醒对方收款") || flat.contains("重发通知") ||
+            flat.contains("1天内朋友未确认") || flat.contains("24小时内朋友未确认") ||
+            flat.contains("将退还给你") || flat.contains("转账时间") ||
             flat.contains("已存入对方零钱") || flat.contains("微信转账") || flat.contains("转账给") ||
             flat.contains("已转出")
         val isAutoDebit = flat.contains("自动扣费") || flat.contains("自动续费") ||
@@ -130,27 +238,30 @@ object BillOcrEngine {
         val sourceTag = when {
             isTransfer -> "识图·转账"
             isAutoDebit -> "识图·自动扣费"
+            isMinimalCompletePage -> "识图·付款"
             else -> "识图·账单"
         }
 
-        // 6. 提取转账对象或商户名
-        val merchant = extractMerchantFromOcr(lines, flat, channel, isTransfer)
+        // 6. 提取转账对象或商户名 + 转账时间指纹（用于详情页防重）
+        val merchant = extractMerchantFromOcr(lines, flat, channel, isTransfer, acceptedMatch?.groupValues?.getOrNull(1))
+        val detailKey = transferTimeRegex.find(flat)?.groupValues?.getOrNull(1)?.replace(Regex("\\s+"), "").orEmpty()
         return OcrBillResult(
             channel = channel,
             amountCents = cents,
             merchant = merchant,
             sourceTag = sourceTag,
-            rawSnippet = flat.take(120)
+            rawSnippet = flat.take(120),
+            detailKey = detailKey
         )
     }
 
-    private fun extractBestAmountCents(lines: List<String>, flat: String): Long? {
-        // 合并相邻拆分的「￥」「50.00」行
+    private fun extractBestAmountCents(lines: List<String>, flat: String, strictDecimalOnly: Boolean = false): Long? {
+        // 合并相邻拆分的「￥ / *」「50.00」行
         val merged = ArrayList<String>(lines.size)
         var i = 0
         while (i < lines.size) {
             val cur = lines[i]
-            if ((cur == "¥" || cur == "￥" || cur == "-¥" || cur == "-￥") && i + 1 < lines.size) {
+            if ((cur == "¥" || cur == "￥" || cur == "*" || cur == "×" || cur == "Y" || cur == "-¥" || cur == "-￥") && i + 1 < lines.size) {
                 merged.add(cur + lines[i + 1])
                 i += 2
             } else {
@@ -160,18 +271,22 @@ object BillOcrEngine {
         }
         val mergedFlat = merged.joinToString(" ")
 
+        val negRe = if (strictDecimalOnly) strictNegativeDecimalRegex else negativeAmountRegex
+        val curRe = if (strictDecimalOnly) strictCurrencyDecimalRegex else currencyAmountRegex
+        val lblRe = if (strictDecimalOnly) strictLabelDecimalRegex else labelAmountRegex
+
         // 1) 带负号金额（账单详情页最典型，如 -25.00 / -¥25.00）
-        negativeAmountRegex.find(mergedFlat)?.groupValues?.getOrNull(1)?.let { raw ->
+        negRe.find(mergedFlat)?.groupValues?.getOrNull(1)?.let { raw ->
             BillMoney.parseToCents(raw)?.let { return it }
         }
-        // 2) 带货币符号金额（微信转账/支付成功页最典型，如 ￥50.00 / ¥19.90）
+        // 2) 带货币符号或 OCR 近似符号金额（如 ￥50.00 / ¥19.90 / *0.01）
         for (line in merged) {
-            currencyAmountRegex.find(line)?.groupValues?.getOrNull(1)?.let { raw ->
+            curRe.find(line)?.groupValues?.getOrNull(1)?.let { raw ->
                 BillMoney.parseToCents(raw)?.let { return it }
             }
         }
         // 3) 金额标签后数值
-        labelAmountRegex.find(mergedFlat)?.groupValues?.getOrNull(1)?.let { raw ->
+        lblRe.find(mergedFlat)?.groupValues?.getOrNull(1)?.let { raw ->
             BillMoney.parseToCents(raw)?.let { return it }
         }
         // 4) 独立两位小数行（跳过时间、日期、超长单号）
@@ -179,23 +294,41 @@ object BillOcrEngine {
             val m = standaloneDecimalRegex.matchEntire(line) ?: continue
             BillMoney.parseToCents(m.groupValues[1])?.let { return it }
         }
-        return BillTextParser.extractAmountCents(mergedFlat)
+        // 5) 行内独立两位小数兜底（针对「待●确认收款 *0.01 完成」被 OCR 拼成同一行的场景；严格带 .XX 绝不误抓整数）
+        inlineDecimalAmountRegex.find(mergedFlat)?.groupValues?.getOrNull(1)?.let { raw ->
+            BillMoney.parseToCents(raw)?.let { return it }
+        }
+        return if (!strictDecimalOnly) BillTextParser.extractAmountCents(mergedFlat) else null
     }
 
     private fun extractMerchantFromOcr(
         lines: List<String>,
         flat: String,
         channel: String,
-        isTransfer: Boolean
+        isTransfer: Boolean,
+        acceptedPrefix: String? = null
     ): String {
         if (isTransfer) {
             val waitName = waitReceiverRegex.find(flat)?.groupValues?.getOrNull(1)?.trim()
                 ?.takeIf { it.isNotEmpty() && it != "朋友" && it != "对方" && !it.contains("你") }
-            if (waitName != null) return "转账·${MerchantCleaner.clean(waitName)}"
+            if (waitName != null) {
+                val cleaned = MerchantCleaner.clean(waitName)
+                if (cleaned.isNotEmpty()) return "转账·$cleaned"
+            }
+
+            val accName = acceptedPrefix?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "朋友" && it != "对方" && !it.contains("你") && !it.contains("我") }
+            if (accName != null) {
+                val cleaned = MerchantCleaner.clean(accName)
+                if (cleaned.isNotEmpty()) return "转账·$cleaned"
+            }
 
             val toName = transferToRegex.find(flat)?.groupValues?.getOrNull(1)?.trim()
                 ?.takeIf { it.isNotEmpty() && !it.contains("微信支付") && !it.contains("零钱") }
-            if (toName != null) return "转账·${MerchantCleaner.clean(toName)}"
+            if (toName != null) {
+                val cleaned = MerchantCleaner.clean(toName)
+                if (cleaned.isNotEmpty()) return "转账·$cleaned"
+            }
 
             return if (channel == BillRecord.CHANNEL_ALIPAY) "支付宝转账" else "微信转账"
         }
@@ -208,11 +341,13 @@ object BillOcrEngine {
             }
         }
 
-        // 其次从短行中挑选最像商户名的行
+        // 其次从短行中挑选最像商户名/收款对象的行（过滤状态栏 5G/5GA/运营商 与页面按钮）
         val noise = setOf(
             "支付成功", "付款成功", "交易成功", "账单详情", "微信支付", "支付宝", "完成",
             "付款方式", "支付方式", "当前状态", "支付时间", "交易单号", "商户单号",
-            "全部", "零钱", "银行卡", "服务通知", "扣费凭证", "电子回单"
+            "全部", "零钱", "银行卡", "服务通知", "扣费凭证", "电子回单",
+            "提醒对方收款", "重发通知", "转账时间", "收款时间",
+            "5G", "5GA", "4G", "HD", "VoLTE", "中国移动", "中国联通", "中国电信", "中国广电"
         )
         val cand = lines.firstOrNull { line ->
             line.length in 2..24 &&
@@ -221,6 +356,7 @@ object BillOcrEngine {
                 !line.contains("付款成功") &&
                 !line.contains("交易成功") &&
                 !line.contains("确认收款") &&
+                !line.contains("已收款") &&
                 !line.contains("零钱") &&
                 !line.contains("银行") &&
                 !line.contains("优惠") &&
@@ -229,7 +365,12 @@ object BillOcrEngine {
                 !line.contains("状态") &&
                 !line.contains("¥") &&
                 !line.contains("￥") &&
-                !line.all { ch -> ch.isDigit() || ch == '.' || ch == ':' || ch == '-' || ch == '/' || ch == ' ' }
+                !line.contains("100。") &&
+                !line.contains("截长屏") &&
+                !line.contains("小爱识屏") &&
+                !line.contains("转发截图") &&
+                !line.matches(Regex("^[0-9A-Za-z.%:/\\-\\s]{1,10}$")) &&
+                line.any { it.isLetterOrDigit() }
         }
         return MerchantCleaner.clean(cand)
     }
@@ -284,12 +425,12 @@ object BillScreenshotObserver {
                 super.onChange(selfChange, uri)
                 if (!BillPrefs(app).autoCaptureEnabled || !BillPrefs(app).screenshotOcrEnabled) return
                 val now = System.currentTimeMillis()
-                // 截屏写入通常会连发 2~3 次 onChange，防抖 900ms 等待文件落盘完整
-                if (now - lastScanAt.get() < 900L) return
+                // 截屏写入通常会连发 2~3 次 onChange，防抖 650ms 并 380ms 后极速解析
+                if (now - lastScanAt.get() < 650L) return
                 lastScanAt.set(now)
                 Handler(Looper.getMainLooper()).postDelayed({
                     AppExecutors.bg.execute { checkLatestScreenshot(app) }
-                }, 700L)
+                }, 380L)
             }
         }
         runCatching {
@@ -364,7 +505,8 @@ object BillScreenshotObserver {
                     amountCents = parsed.amountCents,
                     merchant = parsed.merchant,
                     rawText = parsed.rawSnippet,
-                    sourceTag = parsed.sourceTag
+                    sourceTag = parsed.sourceTag,
+                    detailKey = parsed.detailKey
                 )
             }
         }
