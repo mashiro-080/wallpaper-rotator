@@ -8,14 +8,27 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.util.concurrent.atomic.AtomicReference
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -76,64 +89,152 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 微信 / 支付宝支出文案解析器（仅解析支出，自动过滤收款/红包/退款与内部资金划转） */
+/** 微信 / 支付宝 / 可选短信与银行卡支出文案解析器（全面支持免密/自动扣费/折叠通知） */
 object BillTextParser {
 
     const val PKG_WECHAT = "com.tencent.mm"
     const val PKG_ALIPAY = "com.eg.android.AlipayGphone"
 
+    private val bankSmsPackages = setOf(
+        "com.android.mms",
+        "com.miui.mms",
+        "com.google.android.apps.messaging",
+        "com.unionpay",
+        "com.mipay.wallet",
+        "com.xiaomi.wallet",
+        "com.icbc",
+        "com.chinamworld.main",
+        "com.cmbchina.pb",
+        "com.abchina.ebank",
+        "com.bankcomm.Bankcomm",
+        "com.chinamworld.bocmbci",
+        "com.pingan.paces.ccms",
+        "com.psbc.mbank",
+        "com.cebbank.mobile.cemb",
+        "com.cib.cibmb",
+        "com.ecitic.bank.mobile",
+        "com.spdbccc.app",
+        "com.hxb.mobile.client"
+    )
+
     data class ParsedExpense(
         val channel: String,
         val amountCents: Long,
-        val merchant: String
+        val merchant: String,
+        val sourceTag: String
     )
 
-    // 排除收款/红包/退款与“自己转自己”的理财/还款通知（注意不排除宽泛的“提醒”，避免误杀微信/支付宝“交易提醒”）
+    fun resolveChannel(pkg: String, prefs: BillPrefs): String? {
+        if (pkg == PKG_WECHAT) return if (prefs.listenWechat) BillRecord.CHANNEL_WECHAT else null
+        if (pkg == PKG_ALIPAY) return if (prefs.listenAlipay) BillRecord.CHANNEL_ALIPAY else null
+        if (!prefs.listenBankSms) return null
+        val lower = pkg.lowercase()
+        val matched = pkg in bankSmsPackages ||
+            lower.contains("mms") || lower.contains("sms") ||
+            lower.contains("unionpay") || lower.contains("mipay") ||
+            (lower.contains("bank") && !lower.contains("wallpaper"))
+        return if (matched) BillRecord.CHANNEL_BANK else null
+    }
+
+    // 排除收款/红包/退款与“自己转自己”的理财/还款通知（不排除宽泛的“提醒”，避免误杀交易提醒/扣费提醒）
     private val ignoreKeywords = listOf(
-        "收款", "到账", "收到", "入账", "退款", "退回", "红包", "转入余额", "转入零钱",
+        "收款", "到账", "收到", "入账", "收入", "转入", "退款", "退回", "红包", "转入余额", "转入零钱",
         "余额宝", "零钱通", "理财通", "基金", "信用卡还款", "花呗还款", "提现", "充值成功",
-        "验证", "验证码", "登录", "账单已出", "待付款", "即将到期", "还款提醒", "到期提醒", "缴费提醒"
+        "验证", "验证码", "动态码", "登录", "账单已出", "待付款", "即将到期", "还款提醒", "到期提醒", "缴费提醒",
+        "余额查询", "扣费失败", "支付失败", "扣款失败", "余额不足"
     )
 
-    // 支出正向关键词
+    // 支出正向关键词（全面覆盖普通付款 + 微信/支付宝免密支付 + 自动扣费/续费 + 银行代扣）
     private val expenseKeywords = listOf(
-        "已支付", "支付成功", "付款成功", "支出", "消费", "扣款", "付款", "向", "交易成功", "微信支付凭证"
+        "已支付", "支付成功", "付款成功", "支出", "消费", "扣款", "扣费", "扣除", "代扣",
+        "自动续费", "续费", "免密", "实付", "扣费凭证", "扣费成功", "消费金额", "已扣",
+        "快捷支付", "付款", "向", "交易成功", "微信支付凭证", "支出人民币", "消费人民币"
+    )
+
+    private val bankStrictKeywords = listOf(
+        "消费", "支出", "扣款", "扣费", "扣除", "代扣", "支付", "快捷支付", "自动续费", "实付", "消费人民币", "支出人民币"
     )
 
     private val amountPatterns = listOf(
         Regex("[¥￥]\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)"),
-        Regex("(?:支出|已支付|支付|付款|消费|扣款|金额)[：:为]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?"),
+        Regex("(?:扣费金额|消费金额|交易金额|支出金额|实付金额|付款金额|扣费|扣除|代扣|续费|实付|支出|已支付|支付|付款|消费|扣款|金额|人民币|RMB)[：:为]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?"),
         Regex("([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元")
     )
 
     private val merchantPatterns = listOf(
-        Regex("向\\s*([^，,。\\s¥￥0-9][^，,。¥￥]{1,26}?)\\s*(?:付款|支付|转账)"),
-        Regex("(?:商户|收款方|商家)[：:]\\s*([^，,。\\n]{1,30})"),
-        Regex("在\\s*([^，,。\\s]{1,26}?)\\s*(?:消费|支付|付款)")
+        Regex("(?:扣费项目|扣费服务|扣费商品|服务名称|商品名称|商户名称|商户|收款方|商家)[：:]\\s*([^，,。\\n]{1,30})"),
+        Regex("向\\s*([^，,。\\s¥￥0-9][^，,。¥￥]{1,26}?)\\s*(?:付款|支付|转账|扣费)"),
+        Regex("在\\s*([^，,。\\s]{1,26}?)\\s*(?:消费|支付|付款|扣费)"),
+        Regex("([^，,。\\s¥￥0-9:：]{2,18}?(?:VIP|会员|自动续费|免密支付|云服务|出行))"),
+        Regex("【([^】]{2,20})】")
     )
 
-    fun parseNotification(pkg: String, title: String, text: String): ParsedExpense? {
-        val channel = when (pkg) {
-            PKG_WECHAT -> BillRecord.CHANNEL_WECHAT
-            PKG_ALIPAY -> BillRecord.CHANNEL_ALIPAY
-            else -> return null
+    fun parseNotification(
+        pkg: String,
+        title: String,
+        text: String,
+        lines: List<String> = emptyList(),
+        subText: String = "",
+        ticker: String = "",
+        prefs: BillPrefs? = null
+    ): ParsedExpense? {
+        val channel = if (prefs != null) {
+            resolveChannel(pkg, prefs) ?: return null
+        } else {
+            when (pkg) {
+                PKG_WECHAT -> BillRecord.CHANNEL_WECHAT
+                PKG_ALIPAY -> BillRecord.CHANNEL_ALIPAY
+                else -> BillRecord.CHANNEL_BANK
+            }
         }
-        val combined = "$title $text".trim()
+
+        // 优先逐行扫描折叠通知（微信 InboxStyle 多条消息合并成“2条新消息”时，最新一条在 lines 末尾）
+        if (lines.isNotEmpty()) {
+            for (line in lines.asReversed()) {
+                val res = parseSingleText(channel, title, line)
+                if (res != null) return res
+            }
+        }
+        // 主正文
+        parseSingleText(channel, title, text)?.let { return it }
+        // 副文本 / ticker 兜底
+        if (subText.isNotBlank()) parseSingleText(channel, title, "$text $subText")?.let { return it }
+        if (ticker.isNotBlank()) parseSingleText(channel, title, ticker)?.let { return it }
+        return null
+    }
+
+    private fun parseSingleText(channel: String, title: String, body: String): ParsedExpense? {
+        val combined = "$title $body".trim()
         if (combined.isEmpty()) return null
 
-        // 微信只处理与支付相关的通知（避免普通聊天消息里带“¥20”误触发！）
+        // 微信通道：只处理与支付/扣费/服务通知相关文案，避免普通好友聊天里提“¥20”误触发
         if (channel == BillRecord.CHANNEL_WECHAT) {
-            val isWeChatPay = title.contains("微信支付") || text.contains("微信支付") ||
-                text.contains("支付凭证") || text.contains("已支付") || text.contains("付款成功")
+            val isWeChatPay = title.contains("微信支付") || body.contains("微信支付") ||
+                title.contains("服务通知") || body.contains("服务通知") ||
+                body.contains("支付凭证") || body.contains("扣费凭证") ||
+                body.contains("自动扣费") || body.contains("免密") ||
+                body.contains("自动续费") || body.contains("扣费成功") ||
+                body.contains("已扣费") || body.contains("已支付") ||
+                body.contains("付款成功") || body.contains("代扣")
             if (!isWeChatPay) return null
         }
 
         if (ignoreKeywords.any { combined.contains(it) }) return null
-        if (expenseKeywords.none { combined.contains(it) }) return null
+        if (channel == BillRecord.CHANNEL_BANK) {
+            if (bankStrictKeywords.none { combined.contains(it) }) return null
+        } else {
+            if (expenseKeywords.none { combined.contains(it) }) return null
+        }
 
         val cents = extractAmountCents(combined) ?: return null
-        val merchant = extractMerchant(title, text)
-        return ParsedExpense(channel = channel, amountCents = cents, merchant = merchant)
+        val merchant = extractMerchant(title, body)
+        val sourceTag = when {
+            combined.contains("自动续费") || combined.contains("自动扣费") || combined.contains("代扣") || combined.contains("扣费凭证") -> "自动扣费"
+            combined.contains("免密") -> "免密支付"
+            channel == BillRecord.CHANNEL_BANK -> "银行/短信"
+            else -> "支付捕获"
+        }
+        return ParsedExpense(channel = channel, amountCents = cents, merchant = merchant, sourceTag = sourceTag)
     }
 
     fun extractAmountCents(text: String): Long? {
@@ -151,17 +252,20 @@ object BillTextParser {
         for (p in merchantPatterns) {
             val m = p.find(combined) ?: continue
             val cand = MerchantCleaner.clean(m.groupValues.getOrNull(1))
-            if (cand.isNotEmpty() && !cand.contains("微信支付") && !cand.contains("支付宝")) {
+            if (cand.isNotEmpty() && !cand.contains("微信支付") && !cand.contains("支付宝") && !cand.contains("服务通知")) {
                 return cand
             }
         }
-        // 若标题不是泛称，则尝试清洗标题
         val cleanTitle = MerchantCleaner.clean(title)
         if (cleanTitle.isNotEmpty() &&
             !cleanTitle.contains("微信") &&
             !cleanTitle.contains("支付宝") &&
+            !cleanTitle.contains("服务通知") &&
             !cleanTitle.contains("支付助手") &&
-            !cleanTitle.contains("交易提醒")
+            !cleanTitle.contains("交易提醒") &&
+            !cleanTitle.contains("扣费") &&
+            !cleanTitle.contains("短信") &&
+            !cleanTitle.contains("信息")
         ) {
             return cleanTitle
         }
@@ -232,25 +336,217 @@ object BillPermissionHelper {
     }
 }
 
-/** 捕获分发器：模式 A 优先直接拉起独立确认浮窗，未授悬浮窗或被系统拦截时自动降级为高优先级顶部通知 */
+/**
+ * 系统级悬浮提示条（TYPE_APPLICATION_OVERLAY）：
+ * 专治小米澎湃 OS / Android 14+ 后台静默拦截 startActivity：
+ * 只要授予了悬浮窗权限即 100% 必弹；点击「去记账」由用户主动触摸触发，系统 100% 放行打开完整分类抽屉。
+ */
+object BillOverlayBanner {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var currentView: View? = null
+    private var currentWm: WindowManager? = null
+    private var autoHideRunnable: Runnable? = null
+
+    fun dismiss() {
+        mainHandler.post {
+            autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoHideRunnable = null
+            val v = currentView
+            val wm = currentWm
+            currentView = null
+            currentWm = null
+            if (v != null && wm != null) {
+                runCatching { wm.removeViewImmediate(v) }
+            }
+        }
+    }
+
+    fun show(ctx: Context, pending: PendingBill, confirmIntent: Intent) {
+        val app = ctx.applicationContext
+        if (!BillPermissionHelper.canDrawOverlays(app)) return
+        mainHandler.post {
+            dismissSync()
+            runCatching {
+                val wm = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@runCatching
+                val density = app.resources.displayMetrics.density
+                fun dp(v: Int): Int = (v * density + 0.5f).toInt()
+
+                val root = LinearLayout(app).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    background = GradientDrawable().apply {
+                        setColor(0xFFFCFAFF.toInt())
+                        cornerRadius = dp(20).toFloat()
+                        setStroke(dp(1), 0xFFB89FEB.toInt())
+                    }
+                    elevation = dp(8).toFloat()
+                }
+
+                // 顶行：渠道标签 + 暂存提示
+                val topRow = LinearLayout(app).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val chBgColor = when (pending.channel) {
+                    BillRecord.CHANNEL_WECHAT -> 0xFFE6F9EE.toInt()
+                    BillRecord.CHANNEL_ALIPAY -> 0xFFE8F2FF.toInt()
+                    else -> 0xFFFFF1E6.toInt()
+                }
+                val chFgColor = when (pending.channel) {
+                    BillRecord.CHANNEL_WECHAT -> 0xFF07C160.toInt()
+                    BillRecord.CHANNEL_ALIPAY -> 0xFF1677FF.toInt()
+                    else -> 0xFFE07B24.toInt()
+                }
+                val badge = TextView(app).apply {
+                    text = "${BillMoney.channelLabel(pending.channel)} · ${pending.sourceTag}"
+                    setTextColor(chFgColor)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                    background = GradientDrawable().apply {
+                        setColor(chBgColor)
+                        cornerRadius = dp(10).toFloat()
+                    }
+                }
+                val subHint = TextView(app).apply {
+                    text = "  已暂存至记账主界面"
+                    setTextColor(0xFF666078.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                }
+                topRow.addView(badge)
+                topRow.addView(subHint)
+                root.addView(topRow)
+
+                // 底行：商户 + 金额 + 稍后记 / 去记账
+                val botRow = LinearLayout(app).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(8), 0, 0)
+                }
+                val titleTv = TextView(app).apply {
+                    val m = pending.merchant.ifBlank { "待确认支出" }
+                    text = "$m  -${BillMoney.format(pending.amountCents)}"
+                    setTextColor(0xFF1E1B29.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    setTypeface(null, Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val laterBtn = TextView(app).apply {
+                    text = "稍后记"
+                    setTextColor(0xFF666078.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(0xFFECE6F6.toInt())
+                        cornerRadius = dp(14).toFloat()
+                    }
+                    setOnClickListener { dismiss() }
+                }
+                val spacer = View(app).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+                }
+                val goBtn = TextView(app).apply {
+                    text = "去记账"
+                    setTextColor(0xFFFFFFFF.toInt())
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(14), dp(6), dp(14), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(0xFF6D4CC4.toInt())
+                        cornerRadius = dp(14).toFloat()
+                    }
+                    setOnClickListener {
+                        dismiss()
+                        runCatching { app.startActivity(confirmIntent) }
+                    }
+                }
+                botRow.addView(titleTv)
+                botRow.addView(laterBtn)
+                botRow.addView(spacer)
+                botRow.addView(goBtn)
+                root.addView(botRow)
+
+                val winType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WindowManager.LayoutParams.TYPE_PHONE
+                }
+                val maxW = (app.resources.displayMetrics.widthPixels - dp(24)).coerceAtMost(dp(460))
+                val lp = WindowManager.LayoutParams(
+                    maxW,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    winType,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(48)
+                }
+                wm.addView(root, lp)
+                currentView = root
+                currentWm = wm
+
+                val hide = Runnable { dismissSync() }
+                autoHideRunnable = hide
+                mainHandler.postDelayed(hide, 8_000L)
+            }
+        }
+    }
+
+    private fun dismissSync() {
+        autoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        autoHideRunnable = null
+        val v = currentView
+        val wm = currentWm
+        currentView = null
+        currentWm = null
+        if (v != null && wm != null) {
+            runCatching { wm.removeViewImmediate(v) }
+        }
+    }
+}
+
+/** 捕获分发器：捕获瞬间先原子暂存，再尝试弹模式 A 确认抽屉；1.2 秒内若被澎湃 OS 拦截，自动补弹系统级悬浮提示条与顶部通知 */
 object BillCaptureDispatcher {
 
     private const val CHANNEL_ID = "bizhi_bill_capture"
+    const val EXTRA_PENDING_ID = "bill_pending_id"
     const val EXTRA_CHANNEL = "bill_channel"
     const val EXTRA_AMOUNT_CENTS = "bill_amount_cents"
     const val EXTRA_MERCHANT = "bill_merchant"
+    const val EXTRA_TIMESTAMP = "bill_timestamp"
+    const val EXTRA_SOURCE_TAG = "bill_source_tag"
     const val EXTRA_IS_SIM = "bill_is_sim"
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val shownPendingId = AtomicReference<String?>(null)
+
+    fun markConfirmShown(pendingId: String?) {
+        if (!pendingId.isNullOrEmpty()) {
+            shownPendingId.set(pendingId)
+        }
+        BillOverlayBanner.dismiss()
+    }
 
     fun buildConfirmIntent(
         ctx: Context,
+        pendingId: String,
         channel: String,
         amountCents: Long,
         merchant: String,
+        timestamp: Long = System.currentTimeMillis(),
+        sourceTag: String = "自动捕获",
         isSim: Boolean = false
     ): Intent = Intent(ctx, BillQuickConfirmActivity::class.java)
+        .putExtra(EXTRA_PENDING_ID, pendingId)
         .putExtra(EXTRA_CHANNEL, channel)
         .putExtra(EXTRA_AMOUNT_CENTS, amountCents)
         .putExtra(EXTRA_MERCHANT, merchant)
+        .putExtra(EXTRA_TIMESTAMP, timestamp)
+        .putExtra(EXTRA_SOURCE_TAG, sourceTag)
         .putExtra(EXTRA_IS_SIM, isSim)
         .addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -265,10 +561,12 @@ object BillCaptureDispatcher {
         amountCents: Long,
         merchant: String,
         rawText: String,
+        sourceTag: String = "支付捕获",
         forcePopup: Boolean = false
     ) {
         val app = ctx.applicationContext
         val repo = BillRepo.get(app)
+        val prefs = BillPrefs(app)
         if (!forcePopup && !BillDeduplicator.shouldAccept(channel, amountCents)) {
             repo.appendCaptureLog(
                 BillCaptureLogEntry(
@@ -279,28 +577,70 @@ object BillCaptureDispatcher {
             return
         }
 
-        val intent = buildConfirmIntent(app, channel, amountCents, merchant, isSim = forcePopup)
-        var launched = false
+        // 第 0 毫秒先写入「待确认支出」暂存池，确保任何拦截/关闭/超时都绝不丢账
+        val now = System.currentTimeMillis()
+        val pending = repo.addPendingBill(
+            channel = channel,
+            amountCents = amountCents,
+            merchant = merchant,
+            rawText = rawText,
+            timestamp = now,
+            sourceTag = sourceTag,
+            allowDuplicate = forcePopup
+        )
+
+        val intent = buildConfirmIntent(
+            ctx = app,
+            pendingId = pending.id,
+            channel = pending.channel,
+            amountCents = pending.amountCents,
+            merchant = pending.merchant,
+            timestamp = pending.timestamp,
+            sourceTag = pending.sourceTag,
+            isSim = forcePopup
+        )
+
+        var attempted = false
         if (forcePopup || BillPermissionHelper.canDrawOverlays(app)) {
-            launched = runCatching {
+            attempted = runCatching {
                 app.startActivity(intent)
                 true
             }.getOrDefault(false)
         }
 
-        if (launched) {
+        if (attempted) {
             repo.appendCaptureLog(
                 BillCaptureLogEntry(
-                    System.currentTimeMillis(), source, channel, rawText.take(120),
-                    amountCents, merchant, "已弹出模式A确认浮窗"
+                    now, source, channel, rawText.take(120),
+                    amountCents, merchant, "已暂存并拉起模式A浮窗（$sourceTag）"
                 )
             )
+            // 1.2 秒存活回执检测：若小米澎湃 OS 静默拦截了后台 startActivity，自动补弹系统级悬浮条 + 通知
+            if (!forcePopup) {
+                mainHandler.postDelayed({
+                    if (shownPendingId.get() != pending.id) {
+                        if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
+                            BillOverlayBanner.show(app, pending, intent)
+                        }
+                        postFallbackNotification(app, pending, intent)
+                        repo.appendCaptureLog(
+                            BillCaptureLogEntry(
+                                System.currentTimeMillis(), source, channel, rawText.take(120),
+                                amountCents, merchant, "大抽屉被后台拦截，已弹系统悬浮条/通知并暂存主界面"
+                            )
+                        )
+                    }
+                }, 1200L)
+            }
         } else {
-            postFallbackNotification(app, channel, amountCents, merchant, intent)
+            if (prefs.overlayBannerFallback && BillPermissionHelper.canDrawOverlays(app)) {
+                BillOverlayBanner.show(app, pending, intent)
+            }
+            postFallbackNotification(app, pending, intent)
             repo.appendCaptureLog(
                 BillCaptureLogEntry(
-                    System.currentTimeMillis(), source, channel, rawText.take(120),
-                    amountCents, merchant, "未授悬浮窗/后台弹窗，已降级顶部通知"
+                    now, source, channel, rawText.take(120),
+                    amountCents, merchant, "未授悬浮窗，已发顶部通知并暂存主界面"
                 )
             )
         }
@@ -308,9 +648,7 @@ object BillCaptureDispatcher {
 
     private fun postFallbackNotification(
         ctx: Context,
-        channel: String,
-        amountCents: Long,
-        merchant: String,
+        pending: PendingBill,
         intent: Intent
     ) {
         try {
@@ -321,11 +659,11 @@ object BillCaptureDispatcher {
                     "自动记账确认",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "微信/支付宝支付后弹出记账确认"
+                    description = "微信/支付宝/自动扣费捕获后弹出记账确认"
                 }
                 nm.createNotificationChannel(ch)
             }
-            val reqCode = ((System.currentTimeMillis() / 1000L) and 0x7FFF).toInt() + 41000
+            val reqCode = ((pending.timestamp / 1000L) and 0x7FFF).toInt() + 41000
             val pi = PendingIntent.getActivity(
                 ctx,
                 reqCode,
@@ -338,11 +676,11 @@ object BillCaptureDispatcher {
                 @Suppress("DEPRECATION")
                 Notification.Builder(ctx)
             }
-            val chLabel = BillMoney.channelLabel(channel)
+            val chLabel = BillMoney.channelLabel(pending.channel)
             val body = buildString {
-                append("$chLabel 支出 ${BillMoney.format(amountCents)}")
-                if (merchant.isNotBlank()) append(" · $merchant")
-                append("（点击确认分类与账本）")
+                append("$chLabel${pending.sourceTag} ${BillMoney.format(pending.amountCents)}")
+                if (pending.merchant.isNotBlank()) append(" · ${pending.merchant}")
+                append("（已暂存，点击立即分类）")
             }
             val n = builder
                 .setSmallIcon(R.mipmap.ic_launcher)
@@ -358,30 +696,56 @@ object BillCaptureDispatcher {
     }
 }
 
-/** 主力捕获服务：监听微信与支付宝支付通知 */
+/** 主力捕获服务：监听微信、支付宝与可选银行/短信支出通知（支持折叠消息逐行读取） */
 class BillNotificationListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
-        if (pkg != BillTextParser.PKG_WECHAT && pkg != BillTextParser.PKG_ALIPAY) return
         val app = applicationContext
-        if (!BillPrefs(app).autoCaptureEnabled) return
+        val prefs = BillPrefs(app)
+        if (!prefs.autoCaptureEnabled) return
+
+        val resolvedChannel = BillTextParser.resolveChannel(pkg, prefs) ?: return
 
         val extras = sbn.notification?.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
         val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-        val text = bigText.ifBlank { extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty() }
-        val raw = "$title | $text".trim()
+        val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val text = bigText.ifBlank { normalText }
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
+        val ticker = sbn.notification?.tickerText?.toString().orEmpty()
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .orEmpty()
 
-        val parsed = BillTextParser.parseNotification(pkg, title, text)
+        val raw = buildString {
+            append(title)
+            if (text.isNotBlank()) append(" | ").append(text)
+            if (textLines.isNotEmpty()) append(" | lines=").append(textLines.last())
+            else if (subText.isNotBlank()) append(" | ").append(subText)
+        }.trim()
+
+        val parsed = BillTextParser.parseNotification(
+            pkg = pkg,
+            title = title,
+            text = text,
+            lines = textLines,
+            subText = subText,
+            ticker = ticker,
+            prefs = prefs
+        )
         if (parsed == null) {
-            // 仅在包含金额数字或支付字样时记录跳过日志，避免普通微信聊天刷满日志
-            if (raw.contains("支付") || raw.contains("付款") || raw.contains("支出") || raw.contains("¥") || raw.contains("￥")) {
+            // 放宽诊断日志范围，便于排查微信/支付宝/银行新式自动扣费文案
+            val hasMoneyHint = raw.contains("支付") || raw.contains("付款") || raw.contains("支出") ||
+                raw.contains("扣费") || raw.contains("扣款") || raw.contains("扣除") ||
+                raw.contains("代扣") || raw.contains("续费") || raw.contains("免密") ||
+                raw.contains("消费") || raw.contains("¥") || raw.contains("￥") || raw.contains("元")
+            if (hasMoneyHint) {
                 BillRepo.get(app).appendCaptureLog(
                     BillCaptureLogEntry(
                         System.currentTimeMillis(), "通知",
-                        if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY,
-                        raw.take(120), 0L, "", "已忽略（非支出/划转/不匹配）"
+                        resolvedChannel,
+                        raw.take(140), 0L, "", "已忽略（非支出/划转/规则未命中）"
                     )
                 )
             }
@@ -394,7 +758,8 @@ class BillNotificationListener : NotificationListenerService() {
             channel = parsed.channel,
             amountCents = parsed.amountCents,
             merchant = parsed.merchant,
-            rawText = raw
+            rawText = raw,
+            sourceTag = parsed.sourceTag
         )
     }
 }
@@ -496,9 +861,12 @@ class BillAccessibilityService : AccessibilityService() {
 class BillQuickConfirmActivity : ComponentActivity() {
     private data class ConfirmPayload(
         val requestId: Long,
+        val pendingId: String,
         val channel: String,
         val amountCents: Long,
         val merchant: String,
+        val timestamp: Long,
+        val sourceTag: String,
         val isSim: Boolean
     )
 
@@ -509,9 +877,12 @@ class BillQuickConfirmActivity : ComponentActivity() {
         seq += 1L
         return ConfirmPayload(
             requestId = seq,
+            pendingId = src?.getStringExtra(BillCaptureDispatcher.EXTRA_PENDING_ID).orEmpty(),
             channel = src?.getStringExtra(BillCaptureDispatcher.EXTRA_CHANNEL) ?: BillRecord.CHANNEL_WECHAT,
             amountCents = src?.getLongExtra(BillCaptureDispatcher.EXTRA_AMOUNT_CENTS, 2850L) ?: 2850L,
             merchant = src?.getStringExtra(BillCaptureDispatcher.EXTRA_MERCHANT).orEmpty(),
+            timestamp = src?.getLongExtra(BillCaptureDispatcher.EXTRA_TIMESTAMP, System.currentTimeMillis()) ?: System.currentTimeMillis(),
+            sourceTag = src?.getStringExtra(BillCaptureDispatcher.EXTRA_SOURCE_TAG).orEmpty().ifBlank { "自动捕获" },
             isSim = src?.getBooleanExtra(BillCaptureDispatcher.EXTRA_IS_SIM, false) ?: false
         )
     }
@@ -527,9 +898,12 @@ class BillQuickConfirmActivity : ComponentActivity() {
                 if (p != null) {
                     key(p.requestId) {
                         BillQuickConfirmContent(
+                            pendingId = p.pendingId,
                             channel = p.channel,
                             initialAmountCents = p.amountCents,
                             rawMerchant = p.merchant,
+                            originalTimestamp = p.timestamp,
+                            sourceTag = p.sourceTag,
                             isSim = p.isSim,
                             onDone = { finishAndRemoveTask() }
                         )
@@ -539,27 +913,48 @@ class BillQuickConfirmActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        BillCaptureDispatcher.markConfirmShown(payloadState.value?.pendingId)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         ThemeHolder.load(applicationContext)
-        payloadState.value = parsePayload(intent)
+        val next = parsePayload(intent)
+        payloadState.value = next
+        BillCaptureDispatcher.markConfirmShown(next.pendingId)
     }
 }
 
 @Composable
 private fun BillQuickConfirmContent(
+    pendingId: String,
     channel: String,
     initialAmountCents: Long,
     rawMerchant: String,
+    originalTimestamp: Long,
+    sourceTag: String,
     isSim: Boolean,
     onDone: () -> Unit
 ) {
-    BackHandler { onDone() }
     val ctx = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val repo = remember { BillRepo.get(ctx) }
     val prefs = remember { BillPrefs(ctx) }
     val scope = rememberCoroutineScope()
+    val timeoutAction = remember { prefs.timeoutAction }
+
+    fun saveForLaterAndClose(tag: String = "已暂存") {
+        scope.launch {
+            if (pendingId.isNotEmpty()) {
+                withContext(Dispatchers.IO) { repo.updatePendingTag(pendingId, tag) }
+            }
+            onDone()
+        }
+    }
+
+    BackHandler { saveForLaterAndClose("已暂存") }
 
     val cleanedMerchant = remember(rawMerchant) { MerchantCleaner.clean(rawMerchant) }
     val ledgers = remember { repo.loadLedgers() }
@@ -624,15 +1019,19 @@ private fun BillQuickConfirmContent(
                     remark = remark.trim(),
                     merchant = cleanedMerchant,
                     channel = channel,
+                    timestamp = originalTimestamp,
                     saveCustomAsPreset = customMode && saveAsPreset && customCatInput.isNotBlank(),
                     rememberMerchant = rememberMerchant
                 )
+                if (pendingId.isNotEmpty()) {
+                    repo.removePendingBill(pendingId)
+                }
             }
             onDone()
         }
     }
 
-    // 倒计时自动兜底（点击任何输入项或自填模式时立即暂停）
+    // 倒计时兜底（默认暂存至记账主界面，也可在设置里切换为按预选分类自动入账）
     LaunchedEffect(paused, totalSeconds) {
         if (paused || totalSeconds <= 0) return@LaunchedEffect
         while (remainSec > 0 && !paused && !submitted) {
@@ -642,7 +1041,12 @@ private fun BillQuickConfirmContent(
             }
         }
         if (remainSec <= 0 && !paused && !submitted) {
-            confirmAndSave()
+            if (timeoutAction == BillPrefs.TIMEOUT_AUTO_SAVE) {
+                confirmAndSave()
+            } else {
+                submitted = true
+                saveForLaterAndClose("超时暂存")
+            }
         }
     }
 
@@ -699,16 +1103,25 @@ private fun BillQuickConfirmContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val isWechat = channel == BillRecord.CHANNEL_WECHAT
+                    val chBg = when (channel) {
+                        BillRecord.CHANNEL_WECHAT -> Color(0xFFE6F9EE)
+                        BillRecord.CHANNEL_ALIPAY -> Color(0xFFE8F2FF)
+                        else -> Color(0xFFFFF1E6)
+                    }
+                    val chFg = when (channel) {
+                        BillRecord.CHANNEL_WECHAT -> Color(0xFF07C160)
+                        BillRecord.CHANNEL_ALIPAY -> Color(0xFF1677FF)
+                        else -> Color(0xFFE07B24)
+                    }
                     Surface(
-                        color = if (isWechat) Color(0xFFE6F9EE) else Color(0xFFE8F2FF),
+                        color = chBg,
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
-                            text = if (isWechat) "微信支付" else "支付宝",
+                            text = "${BillMoney.channelLabel(channel)} · $sourceTag",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (isWechat) Color(0xFF07C160) else Color(0xFF1677FF),
+                            color = chFg,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                         )
                     }
@@ -718,9 +1131,9 @@ private fun BillQuickConfirmContent(
                     ) {
                         Text(
                             text = when {
-                                isSim -> "模拟测试 · $selectedCat"
-                                recalledCat != null -> "记忆预选：$recalledCat"
-                                else -> "高频预选：$selectedCat"
+                                isSim -> "模拟 · $selectedCat"
+                                recalledCat != null -> "记忆：$recalledCat"
+                                else -> "高频：$selectedCat"
                             },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -732,8 +1145,9 @@ private fun BillQuickConfirmContent(
                     Text(
                         text = when {
                             totalSeconds <= 0 -> "手动确认"
-                            paused -> "已暂停自动记入"
-                            else -> "${remainSec}s 后自动记入"
+                            paused -> "已暂停倒计时"
+                            timeoutAction == BillPrefs.TIMEOUT_AUTO_SAVE -> "${remainSec}s 后自动记入"
+                            else -> "${remainSec}s 后暂存主界面"
                         },
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.primary
@@ -1063,28 +1477,47 @@ private fun BillQuickConfirmContent(
                     }
                 }
 
-                // 底部按钮：忽略 / 确认记账
+                // 底部按钮：彻底忽略 / 稍后记（暂存主界面） / 确认记账
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    TextButton(
+                        onClick = {
+                            submitted = true
+                            scope.launch {
+                                if (pendingId.isNotEmpty()) {
+                                    withContext(Dispatchers.IO) { repo.removePendingBill(pendingId) }
+                                }
+                                onDone()
+                            }
+                        }
+                    ) {
+                        Text("忽略", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                    }
                     OutlinedButton(
                         onClick = {
                             submitted = true
-                            onDone()
+                            saveForLaterAndClose("已暂存")
                         },
-                        modifier = Modifier.weight(0.36f)
+                        modifier = Modifier.weight(0.42f)
                     ) {
-                        Text("忽略")
+                        Text("稍后记", maxLines = 1)
                     }
                     Button(
                         onClick = { confirmAndSave() },
                         enabled = !submitted && (!customMode || customCatInput.isNotBlank()),
-                        modifier = Modifier.weight(0.64f)
+                        modifier = Modifier.weight(0.58f)
                     ) {
-                        Text(if (customMode) "使用并记账" else "确认记账")
+                        Text(if (customMode) "使用并记账" else "确认记账", maxLines = 1)
                     }
                 }
+                Text(
+                    text = "按返回键、点「稍后记」或倒计时结束，均会保留在记账主界面「待确认支出」",
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

@@ -377,6 +377,7 @@ fun BillPage(
     var ledgers by remember { mutableStateOf<List<BillLedger>>(emptyList()) }
     var categories by remember { mutableStateOf<List<BillCategory>>(emptyList()) }
     var records by remember { mutableStateOf<List<BillRecord>>(emptyList()) }
+    var pendingBills by remember { mutableStateOf<List<PendingBill>>(emptyList()) }
     var activeLedgerId by remember { mutableStateOf(prefs.activeLedgerId) }
     var activeTab by remember { mutableStateOf(0) } // 手机端 0=明细, 1=统计
 
@@ -387,6 +388,8 @@ fun BillPage(
 
     var showNewBill by remember { mutableStateOf(false) }
     var editingBill by remember { mutableStateOf<BillRecord?>(null) }
+    var confirmingPending by remember { mutableStateOf<PendingBill?>(null) }
+    var showClearPendingConfirm by remember { mutableStateOf(false) }
     var detailCategory by remember { mutableStateOf<CategoryStat?>(null) }
     var showExportMemo by remember { mutableStateOf(false) }
     var openedGeneratedMemo by remember { mutableStateOf<MemoNote?>(null) }
@@ -394,21 +397,28 @@ fun BillPage(
     // 实时监听权限状态
     var notifEnabled by remember { mutableStateOf(BillPermissionHelper.isNotificationListenerEnabled(ctx)) }
     var autoCaptureOn by remember { mutableStateOf(prefs.autoCaptureEnabled) }
+    var listenBankOn by remember { mutableStateOf(prefs.listenBankSms) }
     var showIncomeInStats by remember { mutableStateOf(prefs.showIncomeInStats) }
 
     suspend fun reloadAll() {
-        val (l, c, r) = withContext(Dispatchers.IO) {
-            Triple(repo.loadLedgers(), repo.loadCategories(), repo.loadRecords())
+        val (l, c, r, p) = withContext(Dispatchers.IO) {
+            listOf(repo.loadLedgers(), repo.loadCategories(), repo.loadRecords(), repo.loadPendingBills())
         }
-        ledgers = l
-        categories = c
-        records = r
-        if (l.none { it.id == activeLedgerId } && l.isNotEmpty()) {
-            activeLedgerId = l.first().id
+        @Suppress("UNCHECKED_CAST")
+        ledgers = l as List<BillLedger>
+        @Suppress("UNCHECKED_CAST")
+        categories = c as List<BillCategory>
+        @Suppress("UNCHECKED_CAST")
+        records = r as List<BillRecord>
+        @Suppress("UNCHECKED_CAST")
+        pendingBills = p as List<PendingBill>
+        if (ledgers.none { it.id == activeLedgerId } && ledgers.isNotEmpty()) {
+            activeLedgerId = ledgers.first().id
             prefs.activeLedgerId = activeLedgerId
         }
         notifEnabled = BillPermissionHelper.isNotificationListenerEnabled(ctx)
         autoCaptureOn = prefs.autoCaptureEnabled
+        listenBankOn = prefs.listenBankSms
         showIncomeInStats = prefs.showIncomeInStats
     }
 
@@ -598,7 +608,8 @@ fun BillPage(
                     else -> Color(0xFFD97706)
                 }
                 val statusText = when {
-                    liveActive -> "自动监听中 · 微信/支付宝支出"
+                    liveActive && listenBankOn -> "自动监听中 · 微信/支付宝/银行短信"
+                    liveActive -> "自动监听中 · 微信/支付宝/免密扣费"
                     !autoCaptureOn -> "自动记账已暂停（设置中可开启）"
                     else -> "未授通知权限 · 点此开启自动记账"
                 }
@@ -667,6 +678,7 @@ fun BillPage(
                         .weight(0.46f)
                         .fillMaxHeight(),
                     records = ledgerRecords,
+                    pendingBills = pendingBills,
                     categories = categories,
                     catColorMap = catColorMap,
                     searchQuery = searchQuery,
@@ -675,7 +687,15 @@ fun BillPage(
                     onChannelChange = { channelFilter = it },
                     categoryFilter = categoryFilter,
                     onCategoryFilterChange = { categoryFilter = it },
-                    onEdit = { editingBill = it }
+                    onEdit = { editingBill = it },
+                    onConfirmPending = { confirmingPending = it },
+                    onDismissPending = { target ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) { repo.removePendingBill(target.id) }
+                            onShowMessage("已忽略该条待确认支出")
+                        }
+                    },
+                    onClearAllPending = { showClearPendingConfirm = true }
                 )
                 BillStatsPane(
                     modifier = Modifier
@@ -702,6 +722,7 @@ fun BillPage(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
                 records = ledgerRecords,
+                pendingBills = pendingBills,
                 categories = categories,
                 catColorMap = catColorMap,
                 searchQuery = searchQuery,
@@ -710,7 +731,15 @@ fun BillPage(
                 onChannelChange = { channelFilter = it },
                 categoryFilter = categoryFilter,
                 onCategoryFilterChange = { categoryFilter = it },
-                onEdit = { editingBill = it }
+                onEdit = { editingBill = it },
+                onConfirmPending = { confirmingPending = it },
+                onDismissPending = { target ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { repo.removePendingBill(target.id) }
+                        onShowMessage("已忽略该条待确认支出")
+                    }
+                },
+                onClearAllPending = { showClearPendingConfirm = true }
             )
         } else {
             BillStatsPane(
@@ -736,9 +765,11 @@ fun BillPage(
 
     // ---------- 弹窗 ----------
 
-    if (showNewBill || editingBill != null) {
+    if (showNewBill || editingBill != null || confirmingPending != null) {
+        val pendingTarget = confirmingPending
         BillRecordEditorDialog(
             initial = editingBill,
+            initialPending = pendingTarget,
             repo = repo,
             prefs = prefs,
             ledgers = ledgers,
@@ -746,9 +777,11 @@ fun BillPage(
             onDismiss = {
                 showNewBill = false
                 editingBill = null
+                confirmingPending = null
             },
             onSaveNew = { ledgerIds, type, cents, cat, remark, channel, savePreset ->
                 showNewBill = false
+                confirmingPending = null
                 scope.launch {
                     withContext(Dispatchers.IO) {
                         repo.addRecordsToLedgers(
@@ -757,13 +790,24 @@ fun BillPage(
                             amountCents = cents,
                             categoryName = cat,
                             remark = remark,
-                            merchant = "",
+                            merchant = pendingTarget?.merchant.orEmpty(),
                             channel = channel,
+                            timestamp = pendingTarget?.timestamp ?: System.currentTimeMillis(),
                             saveCustomAsPreset = savePreset,
-                            rememberMerchant = false
+                            rememberMerchant = pendingTarget != null && pendingTarget.merchant.isNotBlank()
                         )
+                        if (pendingTarget != null) {
+                            repo.removePendingBill(pendingTarget.id)
+                        }
                     }
-                    onShowMessage(if (ledgerIds.size > 1) "已分别记入 ${ledgerIds.size} 个账本" else "已记入账单")
+                    onShowMessage(
+                        when {
+                            pendingTarget != null && ledgerIds.size > 1 -> "已确认并分别记入 ${ledgerIds.size} 个账本"
+                            pendingTarget != null -> "已确认记入账单"
+                            ledgerIds.size > 1 -> "已分别记入 ${ledgerIds.size} 个账本"
+                            else -> "已记入账单"
+                        }
+                    )
                 }
             },
             onSaveEdit = { updated, savePreset ->
@@ -783,6 +827,26 @@ fun BillPage(
                         onShowMessage("已删除该条账单")
                     }
                 }
+            }
+        )
+    }
+
+    if (showClearPendingConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearPendingConfirm = false },
+            title = { Text("忽略全部待确认支出？") },
+            text = { Text("清空当前 ${pendingBills.size} 笔暂存支出，不会影响已入账的正式账单。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearPendingConfirm = false
+                    scope.launch {
+                        withContext(Dispatchers.IO) { repo.clearPendingBills() }
+                        onShowMessage("已清空待确认支出")
+                    }
+                }) { Text("全部忽略", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearPendingConfirm = false }) { Text("取消") }
             }
         )
     }
@@ -942,6 +1006,7 @@ fun BillPage(
 private fun BillTimelinePane(
     modifier: Modifier,
     records: List<BillRecord>,
+    pendingBills: List<PendingBill>,
     categories: List<BillCategory>,
     catColorMap: Map<String, Color>,
     searchQuery: String,
@@ -950,9 +1015,13 @@ private fun BillTimelinePane(
     onChannelChange: (String) -> Unit,
     categoryFilter: String,
     onCategoryFilterChange: (String) -> Unit,
-    onEdit: (BillRecord) -> Unit
+    onEdit: (BillRecord) -> Unit,
+    onConfirmPending: (PendingBill) -> Unit,
+    onDismissPending: (PendingBill) -> Unit,
+    onClearAllPending: () -> Unit
 ) {
     var showCatDrop by remember { mutableStateOf(false) }
+    var expandAllPending by remember { mutableStateOf(false) }
 
     val filtered = remember(records, searchQuery, channelFilter, categoryFilter) {
         val q = searchQuery.trim().lowercase(Locale.CHINA)
@@ -986,6 +1055,18 @@ private fun BillTimelinePane(
     }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // 待确认支出暂存卡（仅在有暂存条目时展示，0 条自动隐藏）
+        if (pendingBills.isNotEmpty()) {
+            BillPendingExpensesCard(
+                pendingBills = pendingBills,
+                expanded = expandAllPending,
+                onToggleExpand = { expandAllPending = !expandAllPending },
+                onConfirm = onConfirmPending,
+                onDismiss = onDismissPending,
+                onClearAll = onClearAllPending
+            )
+        }
+
         // 搜索框
         OutlinedTextField(
             value = searchQuery,
@@ -1015,6 +1096,7 @@ private fun BillTimelinePane(
                 "all" to "全部",
                 BillRecord.CHANNEL_WECHAT to "微信",
                 BillRecord.CHANNEL_ALIPAY to "支付宝",
+                BillRecord.CHANNEL_BANK to "银行/短信",
                 BillRecord.CHANNEL_MANUAL to "手动"
             ).forEach { (key, label) ->
                 FilterChip(
@@ -1119,11 +1201,180 @@ private fun BillTimelinePane(
 }
 
 @Composable
+private fun BillPendingExpensesCard(
+    pendingBills: List<PendingBill>,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onConfirm: (PendingBill) -> Unit,
+    onDismiss: (PendingBill) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val shown = if (expanded || pendingBills.size <= 3) pendingBills else pendingBills.take(3)
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.26f),
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.2.dp,
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.42f),
+                shape = RoundedCornerShape(20.dp)
+            )
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "待确认支出",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = "${pendingBills.size} 笔",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "全部忽略",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onClearAll() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Text(
+                text = "浮窗漏记、关闭或超时暂存 · 补记仍保留原始扣费时间",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            shown.forEach { item ->
+                val dotColor = when (item.channel) {
+                    BillRecord.CHANNEL_WECHAT -> Color(0xFF07C160)
+                    BillRecord.CHANNEL_ALIPAY -> Color(0xFF1677FF)
+                    BillRecord.CHANNEL_BANK -> Color(0xFFE07B24)
+                    else -> MaterialTheme.colorScheme.primary
+                }
+                val timeStr = remember(item.timestamp) {
+                    val todayKey = billDayKeyFmt.get()?.format(Date()).orEmpty()
+                    val itemKey = billDayKeyFmt.get()?.format(Date(item.timestamp)).orEmpty()
+                    if (todayKey == itemKey) billTimeFmt.get()?.format(Date(item.timestamp)).orEmpty()
+                    else billDetailTimeFmt.get()?.format(Date(item.timestamp)).orEmpty()
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onConfirm(item) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = item.merchant.ifBlank { "待确认支出" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${BillMoney.channelLabel(item.channel)} · $timeStr · ${item.sourceTag}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "-${BillMoney.format(item.amountCents)}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onConfirm(item) }
+                        ) {
+                            Text(
+                                text = "去记账",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                .clickable { onDismiss(item) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "忽略此条",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (pendingBills.size > 3) {
+                Text(
+                    text = if (expanded) "收起其余待确认支出" else "展开查看其余 ${pendingBills.size - 3} 笔待确认支出",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onToggleExpand() }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun BillRecordRow(record: BillRecord, catColor: Color, onClick: () -> Unit) {
     val isIncome = record.type == BillRecord.TYPE_INCOME
     val chColor = when (record.channel) {
         BillRecord.CHANNEL_WECHAT -> Color(0xFF07C160)
         BillRecord.CHANNEL_ALIPAY -> Color(0xFF1677FF)
+        BillRecord.CHANNEL_BANK -> Color(0xFFE07B24)
         else -> MaterialTheme.colorScheme.primary
     }
     Surface(
@@ -2060,6 +2311,7 @@ private fun BillCategoryDetailDialog(
 @Composable
 private fun BillRecordEditorDialog(
     initial: BillRecord?,
+    initialPending: PendingBill? = null,
     repo: BillRepo,
     prefs: BillPrefs,
     ledgers: List<BillLedger>,
@@ -2080,21 +2332,33 @@ private fun BillRecordEditorDialog(
     var type by remember { mutableStateOf(initial?.type ?: BillRecord.TYPE_EXPENSE) }
     var amountText by remember {
         mutableStateOf(
-            if (initial != null) String.format(Locale.US, "%.2f", initial.amountCents / 100.0) else ""
+            when {
+                initial != null -> String.format(Locale.US, "%.2f", initial.amountCents / 100.0)
+                initialPending != null -> String.format(Locale.US, "%.2f", initialPending.amountCents / 100.0)
+                else -> ""
+            }
         )
     }
     val cats = remember(type) { repo.sortedCategories(isIncome = type == BillRecord.TYPE_INCOME, sortByFreq = prefs.sortByFrequency) }
+    val recalledPendingCat = remember(initialPending?.merchant, type) {
+        if (initialPending != null && type == BillRecord.TYPE_EXPENSE) {
+            repo.recallCategoryForMerchant(initialPending.merchant)
+        } else null
+    }
     var selectedCat by remember(type) {
         mutableStateOf(
-            if (initial != null && initial.type == type) initial.categoryName
-            else cats.firstOrNull()?.name ?: if (type == BillRecord.TYPE_INCOME) "工资" else "餐饮"
+            when {
+                initial != null && initial.type == type -> initial.categoryName
+                recalledPendingCat != null -> recalledPendingCat
+                else -> cats.firstOrNull()?.name ?: if (type == BillRecord.TYPE_INCOME) "工资" else "餐饮"
+            }
         )
     }
     var customMode by remember(type) { mutableStateOf(false) }
     var customCat by remember(type) { mutableStateOf("") }
     var saveAsPreset by remember { mutableStateOf(prefs.defaultSaveCustomPreset) }
-    var remark by remember { mutableStateOf(initial?.remark ?: "") }
-    var channel by remember { mutableStateOf(initial?.channel ?: BillRecord.CHANNEL_MANUAL) }
+    var remark by remember { mutableStateOf(initial?.remark ?: initialPending?.merchant ?: "") }
+    var channel by remember { mutableStateOf(initial?.channel ?: initialPending?.channel ?: BillRecord.CHANNEL_MANUAL) }
     var selectedLedgers by remember {
         mutableStateOf(setOf(initial?.ledgerId ?: activeLedgerId))
     }
@@ -2103,7 +2367,15 @@ private fun BillRecordEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "记一笔" else "修改账单详情") },
+        title = {
+            Text(
+                when {
+                    initial != null -> "修改账单详情"
+                    initialPending != null -> "确认待记支出"
+                    else -> "记一笔"
+                }
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -2140,6 +2412,7 @@ private fun BillRecordEditorDialog(
                     listOf(
                         BillRecord.CHANNEL_WECHAT to "微信",
                         BillRecord.CHANNEL_ALIPAY to "支付宝",
+                        BillRecord.CHANNEL_BANK to "银行/短信",
                         BillRecord.CHANNEL_MANUAL to "手动/其他"
                     ).forEach { (k, lb) ->
                         FilterChip(
@@ -2330,6 +2603,11 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
     val scope = rememberCoroutineScope()
 
     var autoCapture by remember { mutableStateOf(prefs.autoCaptureEnabled) }
+    var listenWechat by remember { mutableStateOf(prefs.listenWechat) }
+    var listenAlipay by remember { mutableStateOf(prefs.listenAlipay) }
+    var listenBankSms by remember { mutableStateOf(prefs.listenBankSms) }
+    var timeoutAction by remember { mutableStateOf(prefs.timeoutAction) }
+    var overlayBannerFallback by remember { mutableStateOf(prefs.overlayBannerFallback) }
     var a11yEnabled by remember { mutableStateOf(prefs.a11yEnabled) }
     var sortByFreq by remember { mutableStateOf(prefs.sortByFrequency) }
     var defaultSavePreset by remember { mutableStateOf(prefs.defaultSaveCustomPreset) }
@@ -2458,9 +2736,23 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 
             HorizontalDivider()
 
-            // 主开关 & 可选无障碍增强
-            BillSwitchRow("开启自动记账监听", "仅监听微信/支付宝支出通知，不打扰红包/收款", autoCapture) {
+            // 主开关 & 监听渠道 & 可选无障碍增强
+            BillSwitchRow("开启自动记账监听", "捕获瞬间先暂存至记账主界面，绝不丢账", autoCapture) {
                 autoCapture = it; prefs.autoCaptureEnabled = it
+            }
+            if (autoCapture) {
+                BillSwitchRow("监听微信（含服务通知与免密扣费）", "默认开启 · 支持折叠消息逐行解析", listenWechat) {
+                    listenWechat = it; prefs.listenWechat = it
+                }
+                BillSwitchRow("监听支付宝（含自动扣款与免密支付）", "默认开启 · 自动识别续费与代扣", listenAlipay) {
+                    listenAlipay = it; prefs.listenAlipay = it
+                }
+                BillSwitchRow("监听短信 / 银行卡 / 云闪付 / 小米钱包", "可选开关（默认关闭）· 覆盖银行卡自动代扣", listenBankSms) {
+                    listenBankSms = it; prefs.listenBankSms = it
+                }
+                BillSwitchRow("澎湃 OS 悬浮提示条兜底", "后台大抽屉被拦截时 1.2 秒内弹系统级悬浮条", overlayBannerFallback) {
+                    overlayBannerFallback = it; prefs.overlayBannerFallback = it
+                }
             }
             BillSwitchRow(
                 "无障碍精准识别（可选增强）",
@@ -2477,16 +2769,33 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 ) { Text("去开启无障碍服务") }
             }
 
-            // 模式 A 自动入账倒计时
-            Text("模式 A 倒计时自动兜底", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // 模式 A 倒计时时长 & 倒计时结束动作
+            Text("模式 A 悬浮窗倒计时", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf(0 to "关闭自动", 5 to "5 秒", 8 to "8 秒", 12 to "12 秒").forEach { (sec, label) ->
+                listOf(0 to "不自动收起", 5 to "5 秒", 8 to "8 秒", 12 to "12 秒").forEach { (sec, label) ->
                     FilterChip(
                         selected = autoConfirmSec == sec,
                         onClick = { autoConfirmSec = sec; prefs.autoConfirmSeconds = sec },
+                        label = { Text(label) },
+                        colors = billChipColors()
+                    )
+                }
+            }
+            Text("倒计时结束后的动作", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    BillPrefs.TIMEOUT_PENDING to "暂存到主界面（推荐）",
+                    BillPrefs.TIMEOUT_AUTO_SAVE to "按预选分类自动入账"
+                ).forEach { (act, label) ->
+                    FilterChip(
+                        selected = timeoutAction == act,
+                        onClick = { timeoutAction = act; prefs.timeoutAction = act },
                         label = { Text(label) },
                         colors = billChipColors()
                     )
@@ -2527,7 +2836,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 
             HorizontalDivider()
 
-            // 管理支付种类 + 模拟付款测试 + 诊断日志 + 备份
+            // 管理支付种类 + 模拟测试（普通付款 / 自动扣费）+ 诊断日志 + 备份
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2538,18 +2847,24 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 ) { Text("管理支付种类") }
                 OutlinedButton(
                     onClick = {
+                        val parsed = BillTextParser.parseNotification(
+                            pkg = BillTextParser.PKG_WECHAT,
+                            title = "服务通知",
+                            text = "扣费凭证：腾讯视频VIP自动续费，扣费金额25.00元"
+                        )
                         BillCaptureDispatcher.dispatch(
                             ctx = ctx,
                             source = "模拟",
-                            channel = BillRecord.CHANNEL_WECHAT,
-                            amountCents = 2850L,
-                            merchant = "瑞幸咖啡(中关村店)",
-                            rawText = "模拟测试：微信支付已支付 ¥28.50 瑞幸咖啡(中关村店)",
+                            channel = parsed?.channel ?: BillRecord.CHANNEL_WECHAT,
+                            amountCents = parsed?.amountCents ?: 2500L,
+                            merchant = parsed?.merchant?.ifBlank { "腾讯视频VIP" } ?: "腾讯视频VIP",
+                            rawText = "模拟自动扣费：服务通知 | 扣费凭证：腾讯视频VIP自动续费，扣费金额25.00元",
+                            sourceTag = parsed?.sourceTag ?: "自动扣费",
                             forcePopup = true
                         )
                     },
                     modifier = Modifier.weight(1f)
-                ) { Text("模拟付款测试") }
+                ) { Text("模拟自动扣费") }
             }
 
             Row(
@@ -2590,7 +2905,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
         }
         AlertDialog(
             onDismissRequest = { showLogDialog = false },
-            title = { Text("最近 20 条捕获诊断日志") },
+            title = { Text("最近 30 条捕获诊断日志") },
             text = {
                 Box(
                     modifier = Modifier

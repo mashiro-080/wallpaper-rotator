@@ -45,9 +45,21 @@ data class BillRecord(
         const val TYPE_INCOME = "income"
         const val CHANNEL_WECHAT = "wechat"
         const val CHANNEL_ALIPAY = "alipay"
+        const val CHANNEL_BANK = "bank"
         const val CHANNEL_MANUAL = "manual"
     }
 }
+
+/** 捕获后暂存的待确认支出（浮窗未记/关闭/超时后保留在记账主界面，保留原始扣费时间） */
+data class PendingBill(
+    val id: String,
+    val channel: String,
+    val amountCents: Long,
+    val merchant: String = "",
+    val rawText: String = "",
+    val timestamp: Long = System.currentTimeMillis(),
+    val sourceTag: String = "自动捕获"
+)
 
 /** 最近 20 条通知/无障碍捕获诊断日志，方便在小米澎湃 OS 排查新文案 */
 data class BillCaptureLogEntry(
@@ -98,6 +110,7 @@ object BillMoney {
     fun channelLabel(ch: String): String = when (ch) {
         BillRecord.CHANNEL_WECHAT -> "微信"
         BillRecord.CHANNEL_ALIPAY -> "支付宝"
+        BillRecord.CHANNEL_BANK -> "银行/短信"
         else -> "手动"
     }
 }
@@ -148,11 +161,13 @@ class BillRepo private constructor(private val ctx: Context) {
     private val categoriesFile get() = File(ctx.filesDir, "bill_categories.json")
     private val recordsFile get() = File(ctx.filesDir, "bill_records.json")
     private val memoryFile get() = File(ctx.filesDir, "bill_merchant_memory.json")
+    private val pendingFile get() = File(ctx.filesDir, "bill_pending.json")
 
     private var ledgersCache: List<BillLedger>? = null
     private var catsCache: List<BillCategory>? = null
     private var recordsCache: List<BillRecord>? = null
     private var memoryCache: MutableMap<String, String>? = null
+    private var pendingCache: List<PendingBill>? = null
 
     private val captureLogs = CopyOnWriteArrayList<BillCaptureLogEntry>()
 
@@ -177,11 +192,11 @@ class BillRepo private constructor(private val ctx: Context) {
         }
     }
 
-    // ---------- 诊断捕获日志（最近 20 条） ----------
+    // ---------- 诊断捕获日志（最近 30 条） ----------
 
     fun appendCaptureLog(entry: BillCaptureLogEntry) {
         captureLogs.add(0, entry)
-        while (captureLogs.size > 20) {
+        while (captureLogs.size > 30) {
             runCatching { captureLogs.removeAt(captureLogs.size - 1) }
         }
         _revision.value += 1L
@@ -192,6 +207,112 @@ class BillRepo private constructor(private val ctx: Context) {
     fun clearCaptureLogs() {
         captureLogs.clear()
         _revision.value += 1L
+    }
+
+    // ---------- 待确认支出暂存池（捕获即落盘，确认后消单） ----------
+
+    @Synchronized
+    fun loadPendingBills(): List<PendingBill> {
+        pendingCache?.let { return it }
+        val text = readJson(pendingFile) ?: return emptyList<PendingBill>().also { pendingCache = it }
+        val loaded = try {
+            val arr = JSONArray(text)
+            val out = ArrayList<PendingBill>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val amt = o.optLong("amountCents", 0L)
+                if (amt > 0L) {
+                    out.add(
+                        PendingBill(
+                            id = o.getString("id"),
+                            channel = o.optString("channel", BillRecord.CHANNEL_WECHAT),
+                            amountCents = amt,
+                            merchant = o.optString("merchant", ""),
+                            rawText = o.optString("rawText", ""),
+                            timestamp = o.optLong("timestamp", System.currentTimeMillis()),
+                            sourceTag = o.optString("sourceTag", "自动捕获")
+                        )
+                    )
+                }
+            }
+            out.sortedByDescending { it.timestamp }
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        pendingCache = loaded
+        return loaded
+    }
+
+    private fun savePendingLocked(items: List<PendingBill>) {
+        val sorted = items.sortedByDescending { it.timestamp }.take(100)
+        val arr = JSONArray()
+        sorted.forEach { p ->
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("channel", p.channel)
+                    .put("amountCents", p.amountCents)
+                    .put("merchant", p.merchant)
+                    .put("rawText", p.rawText)
+                    .put("timestamp", p.timestamp)
+                    .put("sourceTag", p.sourceTag)
+            )
+        }
+        writeJson(pendingFile, arr.toString())
+        pendingCache = sorted
+        _revision.value += 1L
+    }
+
+    @Synchronized
+    fun addPendingBill(
+        channel: String,
+        amountCents: Long,
+        merchant: String,
+        rawText: String,
+        timestamp: Long = System.currentTimeMillis(),
+        sourceTag: String = "自动捕获",
+        allowDuplicate: Boolean = false
+    ): PendingBill {
+        val cur = loadPendingBills()
+        if (!allowDuplicate) {
+            val dup = cur.firstOrNull {
+                it.channel == channel && it.amountCents == amountCents &&
+                    kotlin.math.abs(timestamp - it.timestamp) <= 30_000L
+            }
+            if (dup != null) return dup
+        }
+        val item = PendingBill(
+            id = "pb_" + UUID.randomUUID().toString().replace("-", "").take(12),
+            channel = channel,
+            amountCents = amountCents,
+            merchant = MerchantCleaner.clean(merchant),
+            rawText = rawText.take(160),
+            timestamp = timestamp,
+            sourceTag = sourceTag.ifBlank { "自动捕获" }
+        )
+        savePendingLocked(listOf(item) + cur)
+        return item
+    }
+
+    @Synchronized
+    fun updatePendingTag(id: String, newTag: String) {
+        if (id.isEmpty()) return
+        val cur = loadPendingBills()
+        if (cur.none { it.id == id }) return
+        savePendingLocked(cur.map { if (it.id == id) it.copy(sourceTag = newTag) else it })
+    }
+
+    @Synchronized
+    fun removePendingBill(id: String) {
+        if (id.isEmpty()) return
+        val cur = loadPendingBills()
+        val next = cur.filterNot { it.id == id }
+        if (next.size != cur.size) savePendingLocked(next)
+    }
+
+    @Synchronized
+    fun clearPendingBills() {
+        if (loadPendingBills().isNotEmpty()) savePendingLocked(emptyList())
     }
 
     // ---------- 多账本 ----------
@@ -869,4 +990,34 @@ class BillPrefs(ctx: Context) {
     var lastSelectedLedgerIds: Set<String>
         get() = sp.getStringSet("lastSelectedLedgerIds", setOf(defaultLedgerId)) ?: setOf(defaultLedgerId)
         set(v) { sp.edit().putStringSet("lastSelectedLedgerIds", v.toSet()).apply() }
+
+    /** 监听微信通知（含微信支付/服务通知/免密扣费），默认开启 */
+    var listenWechat: Boolean
+        get() = sp.getBoolean("listenWechat", true)
+        set(v) { sp.edit().putBoolean("listenWechat", v).apply() }
+
+    /** 监听支付宝通知（含自动扣款/花呗/免密支付），默认开启 */
+    var listenAlipay: Boolean
+        get() = sp.getBoolean("listenAlipay", true)
+        set(v) { sp.edit().putBoolean("listenAlipay", v).apply() }
+
+    /** 可选监听：短信 / 银行卡 / 云闪付 / 小米钱包自动扣款通知，默认关闭 */
+    var listenBankSms: Boolean
+        get() = sp.getBoolean("listenBankSms", false)
+        set(v) { sp.edit().putBoolean("listenBankSms", v).apply() }
+
+    /** 模式 A 浮窗倒计时结束动作："pending"（默认暂存主界面）| "auto_save"（按预选分类自动入账） */
+    var timeoutAction: String
+        get() = sp.getString("timeoutAction", TIMEOUT_PENDING) ?: TIMEOUT_PENDING
+        set(v) { sp.edit().putString("timeoutAction", v).apply() }
+
+    /** 澎湃 OS 后台拦截大抽屉时，1.2 秒内弹出系统级悬浮提示条兜底（默认开启） */
+    var overlayBannerFallback: Boolean
+        get() = sp.getBoolean("overlayBannerFallback", true)
+        set(v) { sp.edit().putBoolean("overlayBannerFallback", v).apply() }
+
+    companion object {
+        const val TIMEOUT_PENDING = "pending"
+        const val TIMEOUT_AUTO_SAVE = "auto_save"
+    }
 }
