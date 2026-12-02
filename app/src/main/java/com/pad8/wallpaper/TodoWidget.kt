@@ -287,11 +287,12 @@ object TodoWidgetCore {
         } else {
             sortedAll
         }
-        val catId = wPrefs.categoryId
+        val rawCatId = wPrefs.categoryId
+        val catName = if (rawCatId.isEmpty()) null else repo.loadCategories().firstOrNull { it.id == rawCatId }?.name
+        val catId = if (catName != null) rawCatId else ""
         val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
         val displayList = if (wPrefs.hideCompleted && frozen == null) byCat.filterNot { it.done } else byCat
         val undoneCount = byCat.count { !it.done }
-        val catName = if (catId.isEmpty()) null else repo.loadCategories().firstOrNull { it.id == catId }?.name
 
         val (dpW, dpH) = widgetSizeDp(ctx, mgr, id, defW, defH)
         val compact = dpW < 185
@@ -736,9 +737,11 @@ private class TodoRemoteViewsFactory(private val ctx: Context) : RemoteViewsServ
 
     override fun onDataSetChanged() {
         val wPrefs = TodoWidgetPrefs(ctx)
+        val repo = MemoRepo.get(ctx)
         lightText = wPrefs.textTheme != "dark"
-        val catId = wPrefs.categoryId
-        val all = MemoRepo.get(ctx).loadTodos()
+        val rawCatId = wPrefs.categoryId
+        val catId = if (rawCatId.isNotEmpty() && repo.loadCategories().any { it.id == rawCatId }) rawCatId else ""
+        val all = repo.loadTodos()
         val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
         items = if (wPrefs.hideCompleted) byCat.filterNot { it.done } else byCat
     }
@@ -812,8 +815,10 @@ class QuickAddTodoActivity : ComponentActivity() {
                     saving = true
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            val catId = TodoWidgetPrefs(applicationContext).categoryId
-                            MemoRepo.get(applicationContext).addTodo(title = text, categoryId = catId)
+                            val repo = MemoRepo.get(applicationContext)
+                            val rawCatId = TodoWidgetPrefs(applicationContext).categoryId
+                            val validCatId = if (rawCatId.isNotEmpty() && repo.loadCategories().any { it.id == rawCatId }) rawCatId else ""
+                            repo.addTodo(title = text, categoryId = validCatId)
                             TodoWidgetCore.scheduleFastRefresh(applicationContext)
                         }
                         closeQuietly()

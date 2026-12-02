@@ -843,7 +843,11 @@ fun BillPage(
                 showNewBill = false
                 confirmingPending = null
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val saved = withContext(Dispatchers.IO) {
+                        // 原子消费待确认支出：防止与悬浮确认窗倒计时/通知同时点击造成同一笔双入账
+                        if (pendingTarget != null && !repo.consumePendingBill(pendingTarget.id)) {
+                            return@withContext false
+                        }
                         repo.addRecordsToLedgers(
                             ledgerIds = ledgerIds,
                             type = type,
@@ -856,12 +860,11 @@ fun BillPage(
                             saveCustomAsPreset = savePreset,
                             rememberMerchant = pendingTarget != null && pendingTarget.merchant.isNotBlank()
                         )
-                        if (pendingTarget != null) {
-                            repo.removePendingBill(pendingTarget.id)
-                        }
+                        true
                     }
                     onShowMessage(
                         when {
+                            !saved -> "该笔支出已完成入账，已自动防重"
                             pendingTarget != null && ledgerIds.size > 1 -> "已确认并分别记入 ${ledgerIds.size} 个账本"
                             pendingTarget != null -> "已确认记入账单"
                             ledgerIds.size > 1 -> "已分别记入 ${ledgerIds.size} 个账本"
@@ -971,7 +974,7 @@ fun BillPage(
     }
 
     renamingLedger?.let { lb ->
-        var name by remember { mutableStateOf(lb.name) }
+        var name by remember(lb.id) { mutableStateOf(lb.name) }
         AlertDialog(
             onDismissRequest = { renamingLedger = null },
             title = { Text("重命名账本") },
@@ -3238,7 +3241,11 @@ private fun BillCategoryManagerDialog(
     )
 
     editingCat?.let { cat ->
-        var rn by remember { mutableStateOf(cat.name) }
+        var rn by remember(cat.id) { mutableStateOf(cat.name) }
+        val dupName = remember(rn, list, cat.id) {
+            val t = rn.trim()
+            t.isNotEmpty() && list.any { it.id != cat.id && it.name == t }
+        }
         AlertDialog(
             onDismissRequest = { editingCat = null },
             title = { Text("重命名支付种类") },
@@ -3247,13 +3254,15 @@ private fun BillCategoryManagerDialog(
                     value = rn,
                     onValueChange = { rn = it },
                     singleLine = true,
+                    isError = dupName,
+                    supportingText = if (dupName) { { Text("已存在同名种类") } } else null,
                     label = { Text("新名称") },
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 TextButton(
-                    enabled = rn.isNotBlank(),
+                    enabled = rn.isNotBlank() && !dupName,
                     onClick = {
                         val n = rn.trim()
                         editingCat = null

@@ -207,15 +207,22 @@ class MemoRepo private constructor(private val ctx: Context) {
     fun deleteTodo(id: String) {
         val all = loadTodos()
         val next = all.filterNot { it.id == id }
-        if (next.size != all.size) saveTodos(next)
+        if (next.size != all.size) {
+            saveTodos(next)
+            TodoReminder.cancel(ctx, id)
+        }
     }
 
     @Synchronized
     fun clearCompletedTodos(): Int {
         val all = loadTodos()
+        val removedItems = all.filter { it.done }
         val remain = all.filterNot { it.done }
-        val removed = all.size - remain.size
-        if (removed > 0) saveTodos(remain)
+        val removed = removedItems.size
+        if (removed > 0) {
+            saveTodos(remain)
+            removedItems.forEach { if (it.dueAt > 0L) TodoReminder.cancel(ctx, it.id) }
+        }
         return removed
     }
 
@@ -434,7 +441,7 @@ class MemoRepo private constructor(private val ctx: Context) {
         return c
     }
 
-    /** 删分类不删内容：该分类下的待办和备忘自动变为未分类 */
+    /** 删分类不删内容：该分类下的待办和备忘自动变为未分类，同步复位小组件筛选防空列表 */
     @Synchronized
     fun deleteCategory(id: String) {
         val cats = loadCategories()
@@ -447,6 +454,10 @@ class MemoRepo private constructor(private val ctx: Context) {
         val allMemos = loadMemos()
         if (allMemos.any { it.categoryId == id }) {
             saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })
+        }
+        val wPrefs = TodoWidgetPrefs(ctx)
+        if (wPrefs.categoryId == id) {
+            wPrefs.categoryId = ""
         }
     }
 

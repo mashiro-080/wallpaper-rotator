@@ -637,6 +637,8 @@ object BillCaptureDispatcher {
         mainHandler.post {
             val active = activeDispatch ?: return@post
             if (active.pending.id != pendingId || active.forcePopup) return@post
+            // 若该笔待确认支出已被用户入账或删除，绝不重拉也不再弹兜底！
+            if (!BillRepo.get(app).isPendingStillOpen(pendingId)) return@post
 
             pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingLaunchRunnable = null
@@ -657,7 +659,7 @@ object BillCaptureDispatcher {
                         active.rawText.take(120),
                         active.pending.amountCents,
                         active.pending.merchant,
-                        "详细记账浮窗被支付结果页/小程序覆盖，0.45秒后自动重拉"
+                        "详细记账浮窗被支付结果页/小程序覆盖，0.22秒后自动重拉"
                     )
                 )
                 scheduleLaunchOnMain(app, active, prefs, BURY_RETRY_DELAY_MS, isRetry = true)
@@ -730,6 +732,12 @@ object BillCaptureDispatcher {
             sourceTag = sourceTag,
             allowDuplicate = forcePopup
         )
+
+        // 跨渠道实时同步：无论由通知、无障碍还是截屏触发，立即通知无障碍服务锁定当前支付结果页，
+        // 防止用户在确认抽屉里选分类超过 5 秒后退回微信「支付成功页」时被无障碍二次复扫再弹一次！
+        if (!forcePopup) {
+            BillAccessibilityService.notifyExternalPaymentCaptured(channel, amountCents)
+        }
 
         val intent = buildConfirmIntent(
             ctx = app,
@@ -809,6 +817,7 @@ object BillCaptureDispatcher {
         val launchTask = Runnable {
             pendingLaunchRunnable = null
             if (activeDispatch?.pending?.id != active.pending.id) return@Runnable
+            if (!active.forcePopup && !BillRepo.get(app).isPendingStillOpen(active.pending.id)) return@Runnable
 
             val attempted = startConfirmActivityBestEffort(app, active.intent)
 
@@ -855,6 +864,7 @@ object BillCaptureDispatcher {
         val r = Runnable {
             pendingFallbackRunnable = null
             if (activeDispatch?.pending?.id != active.pending.id) return@Runnable
+            if (!active.forcePopup && !BillRepo.get(app).isPendingStillOpen(active.pending.id)) return@Runnable
             if (shownPendingId.get() != active.pending.id) {
                 triggerOverlayAndNotificationFallback(
                     app = app,
@@ -1069,6 +1079,12 @@ class BillNotificationListener : NotificationListenerService() {
 class BillAccessibilityService : AccessibilityService() {
 
     companion object {
+        private data class SuppressedResult(
+            val channel: String,
+            val amountCents: Long,
+            val untilMs: Long
+        )
+
         @Volatile
         var isServiceAlive: Boolean = false
             private set
@@ -1077,11 +1093,67 @@ class BillAccessibilityService : AccessibilityService() {
         var hasScreenshotCapability: Boolean = false
             private set
 
+        @Volatile
+        private var isConfirmSheetVisible: Boolean = false
+
+        @Volatile
+        private var suppressedResult: SuppressedResult? = null
+
+        @Volatile
+        private var liveInstanceRef: WeakReference<BillAccessibilityService>? = null
+
         // 3 次初始有界重试（120ms -> 1180ms -> 2260ms，首帧极速扫描且间隔 >1010ms 避开系统 1 秒截屏限频）
         private val RETRY_DELAYS_MS = longArrayOf(120L, 1180L, 2260L)
         // 检测到 FLAG_SECURE 密码黑屏窗后，每 1.02 秒守候，且窗口一变立即抢跑触发（最长 20 秒，退回聊天/切走/锁屏秒停）
         private const val SECURE_WATCH_INTERVAL_MS = 1_020L
         private const val SECURE_WATCH_MAX_TICKS = 20
+        // 确认抽屉关闭后，只要用户还停留在同一张支付结果页（未点「完成」离开），60 秒内绝不对同金额二次复扫弹窗
+        private const val SAME_RESULT_SUPPRESS_MS = 60_000L
+
+        /** 任一通道（通知/无障碍/OCR）捕获成功后调用：立即停掉无障碍竞态守候并锁定当前结果页防二次复弹 */
+        fun notifyExternalPaymentCaptured(channel: String, amountCents: Long) {
+            val now = System.currentTimeMillis()
+            suppressedResult = SuppressedResult(channel, amountCents, now + SAME_RESULT_SUPPRESS_MS)
+            liveInstanceRef?.get()?.onExternalPaymentCaptured(now)
+        }
+
+        /** 同步确认抽屉前后台状态：抽屉展示期间暂停扫描；抽屉关闭退回支付结果页时续期结果页抑制锁（点「完成」离开后即刻解除） */
+        fun setConfirmSheetVisible(visible: Boolean, channel: String? = null, amountCents: Long? = null) {
+            isConfirmSheetVisible = visible
+            if (!visible && channel != null && amountCents != null) {
+                suppressedResult = SuppressedResult(
+                    channel = channel,
+                    amountCents = amountCents,
+                    untilMs = System.currentTimeMillis() + SAME_RESULT_SUPPRESS_MS
+                )
+            }
+        }
+
+        fun isResultSuppressed(channel: String, amountCents: Long): Boolean {
+            val s = suppressedResult ?: return false
+            if (System.currentTimeMillis() > s.untilMs) {
+                suppressedResult = null
+                return false
+            }
+            return s.channel == channel && s.amountCents == amountCents
+        }
+
+        /** 检查当前前台激活窗口是否仍为微信/支付宝（防止用户划回桌面时被 onConfirmBuriedEarly 误重拉） */
+        fun isPaymentAppCurrentlyForeground(): Boolean {
+            val svc = liveInstanceRef?.get() ?: return false
+            return runCatching {
+                val r = svc.rootInActiveWindow
+                try {
+                    val p = r?.packageName?.toString()
+                    p == BillTextParser.PKG_WECHAT || p == BillTextParser.PKG_ALIPAY
+                } finally {
+                    if (r != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        @Suppress("DEPRECATION")
+                        runCatching { r.recycle() }
+                    }
+                }
+            }.getOrDefault(false)
+        }
     }
 
     private val cachedPrefs by lazy { BillPrefs(applicationContext) }
@@ -1119,6 +1191,7 @@ class BillAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        liveInstanceRef = WeakReference(this)
         isServiceAlive = true
         hasScreenshotCapability = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             (serviceInfo?.capabilities?.and(AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) ?: 0) != 0
@@ -1134,12 +1207,21 @@ class BillAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         cancelScheduledScans()
         stopSecurePayWatcher(logIfAllBlack = false)
+        liveInstanceRef = null
         isServiceAlive = false
         hasScreenshotCapability = false
         BillOverlayBanner.attachAccessibilityService(null)
         currentActivityClass = ""
         currentPkg = ""
         super.onDestroy()
+    }
+
+    private fun onExternalPaymentCaptured(now: Long) {
+        lastDispatchedAt = now
+        mainHandler.post {
+            cancelScheduledScans()
+            stopSecurePayWatcher(logIfAllBlack = false)
+        }
     }
 
     private fun cancelScheduledScans() {
@@ -1211,7 +1293,7 @@ class BillAccessibilityService : AccessibilityService() {
             stopSecurePayWatcher(logIfAllBlack = false)
             return
         }
-        if (!Scheduler.isScreenOn(app) || System.currentTimeMillis() - lastDispatchedAt < 5_000L) {
+        if (!Scheduler.isScreenOn(app) || isConfirmSheetVisible || System.currentTimeMillis() - lastDispatchedAt < 5_000L) {
             stopSecurePayWatcher(logIfAllBlack = false)
             return
         }
@@ -1249,7 +1331,7 @@ class BillAccessibilityService : AccessibilityService() {
             val probeMerged = mergeCurrencyNodes(probeTexts)
             val probeJoined = probeMerged.joinToString(" ")
             val hasRealResult = probeMerged.any { it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功") } ||
-                hasTransferResultMarker(probeMerged, probeJoined)
+                hasTransferResultMarker(probeMerged)
             val returnedToNonResult = !hasRealResult && (
                 probeMerged.any {
                     it.contains("按住 说话") || it.contains("按住说话") || it == "通讯录" || it == "发现" ||
@@ -1275,12 +1357,15 @@ class BillAccessibilityService : AccessibilityService() {
     private fun isChatOrNonPaymentScreen(pkg: String, cls: String): Boolean {
         if (cls.isEmpty()) return false
         if (pkg == BillTextParser.PKG_WECHAT) {
-            // 严格隔离聊天页/主页/朋友圈/通讯录/相册选图/扫一扫相机；放行 RemittanceDetailUI 识别「转账待接收界面」
+            // 严格隔离聊天页/主页/朋友圈/通讯录/相册选图/扫一扫相机及所有历史详情页（RemittanceDetailUI/DetailUI），
+            // 确保自动转账识别仅在第一次刚付完款的结果页触发；已完成/历史转账需主动截图才会识别
             return cls.contains("LauncherUI") ||
                 cls.contains("ChattingUI") ||
                 cls.contains("Conversation") ||
                 cls.contains("SnsTimeLineUI") ||
                 cls.contains("SnsComment") ||
+                cls.contains("RemittanceDetailUI") ||
+                cls.contains("DetailUI") ||
                 (cls.contains("Chat") && !cls.contains("Remittance")) ||
                 cls.contains("ContactInfoUI") ||
                 cls.contains("SelectContact") ||
@@ -1353,7 +1438,7 @@ class BillAccessibilityService : AccessibilityService() {
                         val hwBuf = screenshot.hardwareBuffer
                         try {
                             if (isChatOrNonPaymentScreen(currentPkg, currentActivityClass)) return
-                            if (System.currentTimeMillis() - lastDispatchedAt < 5_000L) return
+                            if (isConfirmSheetVisible || System.currentTimeMillis() - lastDispatchedAt < 5_000L) return
                             hasScreenshotCapability = true
                             val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, screenshot.colorSpace) ?: return
                             val softBmp = try {
@@ -1400,6 +1485,14 @@ class BillAccessibilityService : AccessibilityService() {
                                                 "内存OCR已识图但未命中支出/转账规则"
                                             )
                                         )
+                                    }
+                                    return
+                                }
+                                // 若同一张支付结果页刚刚已经弹出并处理过该金额（用户关掉抽屉回到结果页），绝不再二次弹窗！
+                                if (isResultSuppressed(parsed.channel, parsed.amountCents)) {
+                                    mainHandler.post {
+                                        cancelScheduledScans()
+                                        stopSecurePayWatcher(logIfAllBlack = false)
                                     }
                                     return
                                 }
@@ -1463,16 +1556,22 @@ class BillAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg != BillTextParser.PKG_WECHAT && pkg != BillTextParser.PKG_ALIPAY) return
 
-        // 记录窗口切换到微信/支付宝内部任意真实页面或弹窗（含短混淆类名如 k2/u3，仅过滤纯布局容器），防止退回输入页时类名卡死在 UIPageFragmentActivity
+        // 记录窗口切换到微信/支付宝内部任意真实页面（过滤纯布局容器与瞬时弹窗/浮层，避免覆盖 currentActivityClass 或误清防复弹锁）
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val cls = event.className?.toString().orEmpty()
-            val isLayoutContainer = cls.startsWith("android.widget.") ||
+            val isTransientOrContainer = cls.startsWith("android.widget.") ||
                 cls.startsWith("android.view.") ||
+                cls == "android.app.Dialog" ||
+                cls == "android.app.AlertDialog" ||
+                cls.startsWith("androidx.appcompat.app.AlertDialog") ||
                 cls.startsWith("androidx.recyclerview.") ||
                 cls.startsWith("androidx.viewpager.") ||
                 cls.startsWith("androidx.constraintlayout.") ||
-                cls.startsWith("androidx.core.")
-            if (cls.isNotEmpty() && !isLayoutContainer) {
+                cls.startsWith("androidx.core.") ||
+                cls.contains(".dialog.") ||
+                cls.endsWith("Dialog") ||
+                cls.endsWith("PopupWindow")
+            if (cls.isNotEmpty() && !isTransientOrContainer) {
                 currentActivityClass = cls
                 currentPkg = pkg
             }
@@ -1485,18 +1584,21 @@ class BillAccessibilityService : AccessibilityService() {
         if (pkg == BillTextParser.PKG_ALIPAY && !prefs.listenAlipay) return
         if (!Scheduler.isScreenOn(app)) return
 
-        // 严格隐私保护：聊天页/相册选图/扫一扫及非支付结果页（如取消支付退回 k2/u3 输金额页）立即停止守候与扫描
+        // 严格隐私保护：聊天页/历史详情页/相册选图/扫一扫立即停止守候与扫描；
+        // 同时代表用户已点「完成」离开上一笔支付结果页，立刻解除同结果页抑制锁，不影响下一笔正常捕获！
         if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) {
             cancelScheduledScans()
             stopSecurePayWatcher(logIfAllBlack = false)
+            suppressedResult = null
             return
         }
         if (currentActivityClass.isNotEmpty() && !isKnownPaymentResultActivity(pkg, currentActivityClass)) {
+            // 仅停掉密码守候，绝不在此处清 suppressedResult，防止支付结果页上的临时弹窗/浮层把 60 秒防二次复弹锁抹掉！
             stopSecurePayWatcher(logIfAllBlack = false)
         }
 
-        // 刚捕获成功后的 5 秒冷却期内直接跳过
-        if (System.currentTimeMillis() - lastDispatchedAt < 5_000L) return
+        // 确认抽屉正在前台或刚捕获 5 秒冷却期内直接跳过
+        if (isConfirmSheetVisible || System.currentTimeMillis() - lastDispatchedAt < 5_000L) return
 
         // 若已在「等待密码窗退场」守候循环中：一旦窗口状态切换且距上次截屏已满 1 秒，立刻抢跑触发检测，不必傻等剩余定时！
         if (secureWatchRunnable != null) {
@@ -1586,11 +1688,11 @@ class BillAccessibilityService : AccessibilityService() {
         if (texts.isEmpty()) return false
         val mergedLines = mergeCurrencyNodes(texts)
         val joined = mergedLines.joinToString(" ")
-        if (isIncomingOrHistoryLines(mergedLines, joined)) return false
+        if (isIncomingOrHistoryLines(mergedLines)) return false
         val hasPaySuccess = mergedLines.any {
             it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
         }
-        val hasTransferMarker = hasTransferResultMarker(mergedLines, joined)
+        val hasTransferMarker = hasTransferResultMarker(mergedLines)
         val hasDoneBtn = mergedLines.any { it == "完成" || it == "返回商家" || it == "我知道了" }
         val isMinimalComplete = hasDoneBtn &&
             explicitCurrencyAmountRegex.containsMatchIn(joined) &&
@@ -1605,6 +1707,10 @@ class BillAccessibilityService : AccessibilityService() {
             } ?: return false
 
         val channel = if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY
+        if (isResultSuppressed(channel, cents)) {
+            cancelScheduledScans()
+            return true
+        }
         val isTransfer = hasTransferMarker || isMinimalComplete
         val merchant = extractMerchantFromNodes(mergedLines, joined, channel, isTransfer)
         val detailKey = transferTimeRegex.find(joined)?.groupValues?.getOrNull(1)?.replace(Regex("\\s+"), "").orEmpty()
@@ -1664,18 +1770,9 @@ class BillAccessibilityService : AccessibilityService() {
                 line == "转账金额"
         }
 
-    private fun hasRecipientAcceptedMarker(joined: String): Boolean {
-        val m = recipientAcceptedRegex.find(joined) ?: return false
-        val prefix = m.groupValues[1]
-        return !prefix.endsWith("你") &&
-            !prefix.endsWith("我") &&
-            !joined.contains("已存入零钱") &&
-            !joined.contains("已存入你的零钱") &&
-            !joined.contains("向你转账")
-    }
-
-    private fun hasTransferResultMarker(mergedLines: List<String>, joined: String): Boolean =
-        hasRecipientAcceptedMarker(joined) || mergedLines.any { line ->
+    // 实时无障碍仅匹配「第一次刚付完款的即时结果页」，不再匹配历史详情页的「提醒对方收款 / <对方>已收款」
+    private fun hasTransferResultMarker(mergedLines: List<String>): Boolean =
+        mergedLines.any { line ->
             line.contains("已转账") ||
                 line.contains("转账成功") ||
                 line.contains("待朋友确认收款") ||
@@ -1684,25 +1781,21 @@ class BillAccessibilityService : AccessibilityService() {
                 line.contains("待朋友收款") ||
                 line.contains("待对方收款") ||
                 line.contains("等待朋友收款") ||
-                line.contains("提醒对方收款") ||
-                line.contains("重发通知") ||
-                line.contains("1天内朋友未确认") ||
-                line.contains("24小时内朋友未确认") ||
-                line.contains("将退还给你") ||
                 line.contains("已存入对方零钱") ||
                 line.contains("已转出") ||
                 (!line.contains("待你") && waitReceiverRegex.containsMatchIn(line))
         }
 
-    private fun isIncomingOrHistoryLines(mergedLines: List<String>, joined: String): Boolean {
-        val hasIncoming = mergedLines.any { line ->
+    // 实时无障碍严格排除「收款 / 退款 / 历史或已完成转账详情页（含转账时间/收款时间/账单详情/提醒对方收款/已收款）」
+    private fun isIncomingOrHistoryLines(mergedLines: List<String>): Boolean =
+        mergedLines.any { line ->
             line.contains("待你确认收款") ||
                 line.contains("待你收款") ||
                 line.contains("请确认收款") ||
                 line == "确认收款" ||
                 line == "立即收钱" ||
                 line.contains("已收钱") ||
-                line.contains("你已收款") ||
+                line.contains("已收款") ||
                 line.contains("已存入零钱") ||
                 line.contains("已存入你的零钱") ||
                 line.contains("查看零钱") ||
@@ -1711,12 +1804,13 @@ class BillAccessibilityService : AccessibilityService() {
                 line.contains("转入成功") ||
                 line.contains("还款成功") ||
                 line.contains("已退还") ||
-                line.contains("退还给对方")
+                line.contains("退还给对方") ||
+                line.contains("转账时间") ||
+                line.contains("收款时间") ||
+                line.contains("账单详情") ||
+                line.contains("提醒对方收款") ||
+                line.contains("重发通知")
         }
-        if (hasIncoming) return true
-        // 仅当页面出现裸「已收款」且既无对方前缀也无「转账时间」时排除（避免误判己方发出后「<对方>已收款」）
-        return joined.contains("已收款") && !hasRecipientAcceptedMarker(joined) && !joined.contains("转账时间")
-    }
 
     private fun extractMerchantFromNodes(
         mergedLines: List<String>,
@@ -1777,10 +1871,11 @@ class BillAccessibilityService : AccessibilityService() {
         gen: Long
     ) {
         if (gen != currentRetryGen) return
-        if (!Scheduler.isScreenOn(app)) return
+        if (!Scheduler.isScreenOn(app) || isConfirmSheetVisible) return
         if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) {
             cancelScheduledScans()
             stopSecurePayWatcher(logIfAllBlack = false)
+            suppressedResult = null
             return
         }
         val now = System.currentTimeMillis()
@@ -1826,7 +1921,7 @@ class BillAccessibilityService : AccessibilityService() {
         val hasPaySuccess = mergedLines.any {
             it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
         }
-        val hasTransferMarker = hasTransferResultMarker(mergedLines, joined)
+        val hasTransferMarker = hasTransferResultMarker(mergedLines)
 
         // 2. 排除「输密码 / 输入转账金额 / 正在支付转圈中」——跳过本次并继续等待结果页画完！
         val isPrePayOrSpinner = !hasPaySuccess && !hasTransferMarker && isPrePayInputLines(mergedLines)
@@ -1835,8 +1930,8 @@ class BillAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 3. 严格排除「别人转给你 / 收款 / 退款」页（命中则停止重试）
-        if (isIncomingOrHistoryLines(mergedLines, joined)) return
+        // 3. 严格排除「别人转给你 / 收款 / 退款 / 已完成或历史转账详情页」（命中则停止重试）
+        if (isIncomingOrHistoryLines(mergedLines)) return
 
         val hasDoneBtn = mergedLines.any { it == "完成" || it == "返回商家" || it == "我知道了" }
         val isMinimalComplete = hasDoneBtn &&
@@ -1876,7 +1971,14 @@ class BillAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 5. 提取商户名或转账对象 + 转账时间指纹（用于待接收/已收款详情页防重）
+        // 5. 同结果页抑制检查：若刚处理过此笔金额且用户还未点「完成」离开结果页，绝不二次弹窗！
+        if (isResultSuppressed(channel, cents)) {
+            cancelScheduledScans()
+            stopSecurePayWatcher(logIfAllBlack = false)
+            return
+        }
+
+        // 6. 提取商户名或转账对象 + 转账时间指纹
         val merchant = extractMerchantFromNodes(mergedLines, joined, channel, hasOutgoingTransfer)
         val detailKey = transferTimeRegex.find(joined)?.groupValues?.getOrNull(1)?.replace(Regex("\\s+"), "").orEmpty()
 
@@ -2025,6 +2127,7 @@ class BillQuickConfirmActivity : ComponentActivity() {
                             onDone = {
                                 userClosed = true
                                 cancelStableConfirm()
+                                BillAccessibilityService.setConfirmSheetVisible(false, p.channel, p.amountCents)
                                 finishAndRemoveTask()
                             }
                         )
@@ -2042,6 +2145,7 @@ class BillQuickConfirmActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         isResumedNow = true
+        BillAccessibilityService.setConfirmSheetVisible(true)
         resumedAt = SystemClock.elapsedRealtime()
         scheduleStableConfirm(payloadState.value?.pendingId)
     }
@@ -2049,6 +2153,12 @@ class BillQuickConfirmActivity : ComponentActivity() {
     override fun onPause() {
         isResumedNow = false
         cancelStableConfirm()
+        val p = payloadState.value
+        if (p != null && !p.isSim && (userClosed || isFinishing || hasUserInteracted)) {
+            BillAccessibilityService.setConfirmSheetVisible(false, p.channel, p.amountCents)
+        } else {
+            BillAccessibilityService.setConfirmSheetVisible(false)
+        }
         super.onPause()
     }
 
@@ -2059,8 +2169,13 @@ class BillQuickConfirmActivity : ComponentActivity() {
             val visibleMs = SystemClock.elapsedRealtime() - resumedAt
             userClosed = true
             cancelStableConfirm()
-            // 若用户尚未交互且弹出不足 1.8 秒即被退至后台（主扫时被微信支付成功页/商户小程序强行覆盖），立即触发自动重拉/悬浮条兜底
-            if (p != null && !p.isSim && !hasUserInteracted && visibleMs < EARLY_BURY_WINDOW_MS && Scheduler.isScreenOn(applicationContext)) {
+            // 若用户尚未交互且弹出不足 1.8 秒即被退至后台，仅在前台仍为微信/支付宝（或未启无障碍）时判定为被支付结果页覆盖并自动重拉；
+            // 若用户已主动划回桌面或切去其他 App，则绝不强行重弹！
+            val buriedByPayApp = !BillAccessibilityService.isServiceAlive ||
+                BillAccessibilityService.isPaymentAppCurrentlyForeground()
+            if (p != null && !p.isSim && !hasUserInteracted && visibleMs < EARLY_BURY_WINDOW_MS &&
+                buriedByPayApp && Scheduler.isScreenOn(applicationContext)
+            ) {
                 BillCaptureDispatcher.onConfirmBuriedEarly(applicationContext, p.pendingId)
             }
             finishAndRemoveTask()

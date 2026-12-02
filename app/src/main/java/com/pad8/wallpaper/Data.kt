@@ -196,11 +196,16 @@ class WallpaperRepo private constructor(private val ctx: Context) {
         saveGroups(loadGroups().map { if (it.id == id) it.copy(name = newName.trim()) else it })
     }
 
-    /** 删组不删图：组里的壁纸变成未分组 */
+    /** 删组不删图：组里的壁纸变成未分组；若轮播范围正好指向该组则自动复位为全部壁纸 */
     @Synchronized
     fun deleteGroup(id: String) {
         saveGroups(loadGroups().filterNot { it.id == id })
         save(load().map { if (it.groupId == id) it.copy(groupId = "") else it })
+        val prefs = Prefs(ctx)
+        if (prefs.scopeGroupId == id) {
+            prefs.scopeMode = "all"
+            prefs.scopeGroupId = null
+        }
     }
 
     companion object {

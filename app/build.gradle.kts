@@ -12,8 +12,8 @@ android {
         applicationId = "com.pad8.wallpaper"
         minSdk = 26
         targetSdk = 35
-        versionCode = 52
-        versionName = "3.37"
+        versionCode = 54
+        versionName = "3.39"
         vectorDrawables { useSupportLibrary = true }
         ndk {
             abiFilters += listOf("arm64-v8a")

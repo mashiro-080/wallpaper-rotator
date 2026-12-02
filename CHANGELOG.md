@@ -2,6 +2,33 @@
 
 版本号与 APK 的 `versionCode` 一一对应，打 tag 时用 `v3.6` 这种格式。
 
+## v3.39
+全套看板娘与桌面图标焕新为统一 16-bit 精致像素风，并对全项目核心逻辑进行全面隐藏 Bug 审计与加固：
+- **全套 16-bit 像素风看板娘 + 桌面自适应图标升级**：
+  - 全 5 张板块看板娘全部重绘为风格与头身比例完全统一的 ~80×80 精细像素画风，并按板块定制专属形象与背景微特效：
+    - `mascot_global.png`（全局迎宾）：清爽银紫发 + 淡紫星扣披肩 + 元气招手与微光金扣紫色工具箱
+    - `mascot_wallpaper.png`（壁纸轮播）：淡紫樱花画家贝雷帽 + 调色盘围裙 + 挥动微光画笔轮播切换三张风景壁纸卡
+    - `mascot_memo.png`（记事备忘）：细框圆眼镜 + 星发卡 + 高举紫钢笔与绿色勾选 `✓` 待办板 + 灵感小灯泡/便利贴
+    - `mascot_bill.png`（自动记账）：经典俏皮眨眼 + 手持金币与粉猪存钱罐 + 漂浮金币星光与柱状/饼图小账单
+    - `mascot_settings.png`（主题设置）：经典圆框淡紫护目镜 + 扳手齿轮 + 漂浮主题开关 Toggle 与滑块微图标
+  - 同步重新生成全密度 `mipmap-*` 桌面自适应图标（含透明前景、淡紫雾底背景、Android 13+ 单色主题图标）与 `docs/screenshots/icon.png`
+- **全代码逻辑审计与 5 类隐藏 Bug 修复**：
+  - **截屏 OCR 澎湃 OS `IS_PENDING` 竞态修复**：`BillScreenshotObserver` 新增 `IS_PENDING` 与解码结果校验（未落盘完成时不提前写入 `lastProcessedMediaId`，最多自动延后重试 4 次），并复用单实例 `mainHandler`，彻底解决截屏刚落盘被提前标记跳过的问题；`BillOcrEngine` 额外兼容独立 `-` 换行金额合并
+  - **防二次复弹锁 & 划回桌面防误重拉加固**：`BillAccessibilityService` 忽略瞬时 `Dialog`/`PopupWindow` 窗口事件且不再在未识别临时浮层上清空 60 秒 `suppressedResult` 抑制锁；`BillQuickConfirmActivity.onStop` 增加前台支付应用校验，用户划回桌面时绝不误触发早退自动重拉
+  - **记账主界面原子消费防双入账 & 弹窗状态加固**：`BillUi` 确认「待确认支出」改为与悬浮窗一致的原子 `consumePendingBill` 先消费后入账，彻底杜绝并发双记；`BillRepo.renameCategory` 增加同类型重名拦截并同步 UI 实时校验提示；`deleteLedger` 同步清理 `lastSelectedLedgerIds`；`loadLedgers`/`loadCategories` 补齐损坏 JSON 隔离备份；修复重命名弹窗 `remember` 缺 key 隐患
+  - **待办提醒与桌面小组件状态联动修复**：`MemoRepo.deleteTodo`/`clearCompletedTodos` 自动撤销对应 `AlarmManager` 定时提醒防遗留唤醒；删除记事分类或壁纸分组时自动复位小组件筛选与壁纸轮播范围，小组件及 `QuickAddTodoActivity` 对失效分类 ID 自动安全回退
+  - **备忘录长图导出与 ZIP 导入加固**：Android 10+ 导出相册写流失败时自动清理残留 `IS_PENDING=1` 幽灵占位条目；ZIP 导入强化 `canonicalPath` 路径穿越校验并过滤缺失附图引用
+
+## v3.38
+精准收敛实时转账自动识别范围，并彻底根治扫码完成记账后悬浮窗偶尔二次弹出的问题：
+- **已完成/历史转账不再自动跳转（仅首次支付完成或主动截图才弹）**：
+  - 将 `RemittanceDetailUI` 与所有 `DetailUI` 历史详情页重新纳入无障碍隔离名单；实时无障碍与实时 OCR（`strictLiveMode = true`）严格排除含 `转账时间 / 收款时间 / 账单详情 / 提醒对方收款 / 重发通知 / 已收款` 的历史/已完成页面
+  - 主动截图（`BillScreenshotObserver`）与记账页「识图记账」选图（`strictLiveMode = false`）完整保留对「对方已收款」「待接收详情」「账单详情」的离线识别支持
+- **同结果页抑制锁，彻底杜绝记账完成后悬浮窗再次跳出**：
+  - 任一通道（通知/无障碍/OCR）捕获成功瞬间同步通知无障碍服务停掉竞态守候并锁定当前结果页（`suppressedResult`）
+  - 确认抽屉展示期间暂停无障碍扫描；用户完成记账关闭抽屉退回微信「支付成功页」时，只要未点「完成」离开该结果页，60 秒内绝不对同金额二次复扫弹窗（哪怕选分类/写备注耗时超过 5 秒）；一旦点「完成」返回聊天/扫一扫即刻解除抑制，完全不影响下一笔正常捕获
+  - `BillCaptureDispatcher` 拉起、重拉与兜底链路全部增加 `isPendingStillOpen` 守卫，已入账/删除的条目绝不再触发任何残留回调
+
 ## v3.37
 全链路弹出响应极速优化（扫码提速约 0.7 秒，微信转账提速约 1.2～2.0 秒）：
 - **离线 OCR 模型静默预热 + 960px 极速降采样**：无障碍服务启动时后台预热 ML Kit 中文模型（消除首次转账 600～1200ms 冷启动），内存 OCR 推理前将高分全屏位图等比缩至 960px（像素量降 6～9 倍、推理从 ~450ms 降至 ~100ms）

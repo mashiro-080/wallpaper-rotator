@@ -400,6 +400,7 @@ class BillRepo private constructor(private val ctx: Context) {
                 }
                 if (out.isEmpty()) listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本")) else out
             } catch (t: Throwable) {
+                backupCorruptFile(ledgersFile)
                 listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本"))
             }
         }
@@ -452,6 +453,8 @@ class BillRepo private constructor(private val ctx: Context) {
         val prefs = BillPrefs(ctx)
         if (prefs.activeLedgerId == id) prefs.activeLedgerId = next.first().id
         if (prefs.defaultLedgerId == id) prefs.defaultLedgerId = next.first().id
+        val cleanedSelected = prefs.lastSelectedLedgerIds.filter { it != id }.toSet()
+        prefs.lastSelectedLedgerIds = cleanedSelected.ifEmpty { setOf(next.first().id) }
         return true
     }
 
@@ -482,6 +485,7 @@ class BillRepo private constructor(private val ctx: Context) {
                 }
                 out
             } catch (t: Throwable) {
+                backupCorruptFile(categoriesFile)
                 defaultCategories()
             }
         }
@@ -539,12 +543,14 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun renameCategory(id: String, newName: String) {
+    fun renameCategory(id: String, newName: String): Boolean {
         val trimmed = newName.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty()) return false
         val all = loadCategories()
-        val old = all.firstOrNull { it.id == id } ?: return
-        if (old.name == trimmed) return
+        val old = all.firstOrNull { it.id == id } ?: return false
+        if (old.name == trimmed) return true
+        // 阻止同类型下重名导致统计卡片和快捷选中重复高亮
+        if (all.any { it.id != id && it.isIncome == old.isIncome && it.name == trimmed }) return false
         saveCategoriesLocked(all.map { if (it.id == id) it.copy(name = trimmed) else it })
         // 同步更新同类型（支出/收入）的历史账单与商户记忆里的名称，避免跨类型误改
         val recs = loadRecords()
@@ -568,6 +574,7 @@ class BillRepo private constructor(private val ctx: Context) {
             }
             if (memChanged) saveMerchantMemoryLocked(mem)
         }
+        return true
     }
 
     @Synchronized

@@ -82,12 +82,22 @@ object MemoLongImageExporter {
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     ?: return false to "无法写入系统相册"
-                resolver.openOutputStream(uri)?.use { out ->
-                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                } ?: return false to "打开相册输出流失败"
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                try {
+                    val out = resolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("打开相册输出流失败")
+                    out.use {
+                        if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, it)) {
+                            throw IllegalStateException("PNG 编码写入失败")
+                        }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (t: Throwable) {
+                    // 清理残留的 IS_PENDING=1 空条目，避免系统相册出现 0 字节幽灵占位图
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
                 true to "高清长图已保存到相册（Pictures/VioletToolbox）"
             } else {
                 val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "VioletToolbox").apply { mkdirs() }
@@ -401,13 +411,17 @@ object MemoBackupManager {
                                 jsonText = buf.toString("UTF-8")
                             }
                             name.startsWith("images/") -> {
-                                val safeName = name.substringAfterLast('/')
-                                if (safeName.isNotBlank() && !safeName.contains('/')) {
+                                val normalized = name.replace('\\', '/')
+                                val safeName = normalized.substringAfterLast('/')
+                                if (safeName.isNotBlank() && safeName != "." && safeName != ".." && !safeName.contains('/')) {
+                                    val baseDir = repo.imageFile("").canonicalPath + File.separator
                                     val target = repo.imageFile(safeName)
-                                    target.parentFile?.mkdirs()
-                                    if (!target.exists()) {
-                                        target.outputStream().use { zis.copyTo(it) }
-                                        restoredImgs++
+                                    if (target.canonicalPath.startsWith(baseDir)) {
+                                        target.parentFile?.mkdirs()
+                                        if (!target.exists()) {
+                                            target.outputStream().use { zis.copyTo(it) }
+                                            restoredImgs++
+                                        }
                                     }
                                 }
                             }
@@ -465,7 +479,9 @@ object MemoBackupManager {
                     if (iArr != null) {
                         for (j in 0 until iArr.length()) {
                             val fn = iArr.optString(j)
-                            if (fn.isNotEmpty()) imgs.add(fn)
+                            if (fn.isNotEmpty() && !fn.contains('/') && !fn.contains('\\') && !fn.contains("..") && repo.imageFile(fn).exists()) {
+                                imgs.add(fn)
+                            }
                         }
                     }
                     incomingMemos.add(

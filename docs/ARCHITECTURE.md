@@ -1,6 +1,6 @@
 # 架构说明
 
-给后续维护 / 回档用的速查文档（同步至 **v3.37**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
+给后续维护 / 回档用的速查文档（同步至 **v3.39**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
 
 ## 模块划分
 

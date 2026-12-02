@@ -82,16 +82,21 @@ object BillOcrEngine {
         "确认支付", "立即支付", "立即转账", "确认转账", "正在支付", "付款中", "支付中", "转账中"
     )
 
-    // 实时无障碍 OCR 专用：必须命中明确的「已完成/待接收/对方已收款」结果词，绝不靠账单/相册/水印杂词误触发
+    // 实时无障碍 OCR 专用：仅匹配「第一次刚付完款的即时结果页」关键词（绝不包含历史/详情页才有的提醒收款/已收款词）
     private val liveCompletedResultMarkers = listOf(
         "支付成功", "付款成功", "交易成功", "已转账", "转账成功",
         "待朋友确认收款", "待对方确认收款", "等待对方收款", "待朋友收款", "待对方收款", "等待朋友收款",
-        "提醒对方收款", "重发通知", "1天内朋友未确认", "24小时内朋友未确认", "将退还给你",
         "已存入对方零钱", "已转出"
     )
 
-    // 手动截屏/选图 OCR 额外允许的账单详情与自动扣费凭证词
+    // 历史/详情页强特征：实时无障碍自动识别遇到这些词直接跳过（避免点开已完成转账误弹）；主动截图/选图时照常支持
+    private val liveHistoryDetailMarkers = listOf(
+        "转账时间", "收款时间", "账单详情", "提醒对方收款", "重发通知", "已收款"
+    )
+
+    // 手动截屏/选图 OCR 额外允许的账单详情、待接收详情与自动扣费凭证词
     private val manualBillContextMarkers = listOf(
+        "提醒对方收款", "重发通知", "1天内朋友未确认", "24小时内朋友未确认", "将退还给你",
         "转账时间", "收款时间", "确认收款", "自动扣费", "免密支付", "扣费成功", "扣费凭证", "支付凭证",
         "账单详情", "交易单号", "商户全称", "微信支付", "支付宝", "付款方式", "支付方式", "当前状态", "收款方", "实付", "扣款"
     )
@@ -166,6 +171,17 @@ object BillOcrEngine {
         }
     }
 
+    /** 供截屏监听器使用：区分「图片尚未落盘/解码失败(decoded=false)」与「解码成功但非账单(decoded=true, result=null)」 */
+    fun recognizeUriWithStatusSync(ctx: Context, uri: Uri): Pair<Boolean, OcrBillResult?> {
+        val bmp = decodeScaledBitmap(ctx, uri, 1200) ?: return false to null
+        return try {
+            val text = recognizeBitmapSync(bmp) ?: return true to null
+            true to parseOcrText(text)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     /**
      * 将 OCR 识别出的整页多行文本解析为结构化支出（严格校验支付上下文与排除收款/退款）。
      * @param strictLiveMode true 用于无障碍自动内存识图：必须命中明确「已完成/待接收/极简完成页」强特征，绝不因裸「微信支付」或未付款输入页误触发！
@@ -175,10 +191,12 @@ object BillOcrEngine {
         if (lines.isEmpty()) return null
         val flat = lines.joinToString(" ")
 
-        // 1. 排除未付款的输入金额/输密码/转圈/选图画面，并要求命中强支付结果特征
+        // 1. 排除未付款的输入金额/输密码/转圈/选图画面；实时无障碍模式下严格排除历史/已完成转账详情页（仅主动截图/选图才识别）
         if (isPrePaymentInputText(rawText)) return null
+        if (strictLiveMode && liveHistoryDetailMarkers.any { flat.contains(it) }) return null
+
         val hasWaitPayee = !flat.contains("待你") && waitReceiverRegex.containsMatchIn(flat)
-        val acceptedMatch = recipientAcceptedRegex.find(flat)
+        val acceptedMatch = if (strictLiveMode) null else recipientAcceptedRegex.find(flat)
         val hasRecipientAccepted = acceptedMatch != null &&
             !acceptedMatch.groupValues[1].endsWith("你") &&
             !acceptedMatch.groupValues[1].endsWith("我") &&
@@ -193,12 +211,12 @@ object BillOcrEngine {
             currencyAmountRegex.containsMatchIn(flat) || negativeAmountRegex.containsMatchIn(flat)
         }
         val isMinimalCompletePage = hasDoneButton && hasExplicitCurrencyAmount && lines.size <= 12
-        val hasLiveCompletedMarker = hasWaitPayee || hasRecipientAccepted || isMinimalCompletePage ||
+        val hasLiveCompletedMarker = hasWaitPayee || isMinimalCompletePage ||
             liveCompletedResultMarkers.any { flat.contains(it) }
         val hasPayContext = if (strictLiveMode) {
             hasLiveCompletedMarker
         } else {
-            hasLiveCompletedMarker || manualBillContextMarkers.any { flat.contains(it) }
+            hasLiveCompletedMarker || hasRecipientAccepted || manualBillContextMarkers.any { flat.contains(it) }
         }
         if (!hasPayContext) return null
 
@@ -256,12 +274,12 @@ object BillOcrEngine {
     }
 
     private fun extractBestAmountCents(lines: List<String>, flat: String, strictDecimalOnly: Boolean = false): Long? {
-        // 合并相邻拆分的「￥ / *」「50.00」行
+        // 合并相邻拆分的「￥ / * / -」「50.00」行
         val merged = ArrayList<String>(lines.size)
         var i = 0
         while (i < lines.size) {
             val cur = lines[i]
-            if ((cur == "¥" || cur == "￥" || cur == "*" || cur == "×" || cur == "Y" || cur == "-¥" || cur == "-￥") && i + 1 < lines.size) {
+            if ((cur == "¥" || cur == "￥" || cur == "*" || cur == "×" || cur == "Y" || cur == "-¥" || cur == "-￥" || cur == "-") && i + 1 < lines.size) {
                 merged.add(cur + lines[i + 1])
                 i += 2
             } else {
@@ -403,6 +421,7 @@ object BillScreenshotObserver {
     private val registered = AtomicBoolean(false)
     private val lastProcessedMediaId = AtomicLong(-1L)
     private val lastScanAt = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var observer: ContentObserver? = null
 
     fun hasMediaReadPermission(ctx: Context): Boolean {
@@ -420,7 +439,7 @@ object BillScreenshotObserver {
         if (!hasMediaReadPermission(app)) return
         if (!registered.compareAndSet(false, true)) return
 
-        val obs = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        val obs = object : ContentObserver(mainHandler) {
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
                 if (!BillPrefs(app).autoCaptureEnabled || !BillPrefs(app).screenshotOcrEnabled) return
@@ -428,8 +447,8 @@ object BillScreenshotObserver {
                 // 截屏写入通常会连发 2~3 次 onChange，防抖 650ms 并 380ms 后极速解析
                 if (now - lastScanAt.get() < 650L) return
                 lastScanAt.set(now)
-                Handler(Looper.getMainLooper()).postDelayed({
-                    AppExecutors.bg.execute { checkLatestScreenshot(app) }
+                mainHandler.postDelayed({
+                    AppExecutors.bg.execute { checkLatestScreenshot(app, retryAttempt = 0) }
                 }, 380L)
             }
         }
@@ -452,7 +471,14 @@ object BillScreenshotObserver {
         runCatching { ctx.applicationContext.contentResolver.unregisterContentObserver(obs) }
     }
 
-    private fun checkLatestScreenshot(app: Context) {
+    private fun scheduleFlushRetry(app: Context, retryAttempt: Int) {
+        if (retryAttempt >= 4) return
+        mainHandler.postDelayed({
+            AppExecutors.bg.execute { checkLatestScreenshot(app, retryAttempt + 1) }
+        }, 450L)
+    }
+
+    private fun checkLatestScreenshot(app: Context, retryAttempt: Int = 0) {
         if (!hasMediaReadPermission(app)) return
         val proj = mutableListOf(
             MediaStore.Images.Media._ID,
@@ -461,6 +487,7 @@ object BillScreenshotObserver {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             proj.add(MediaStore.Images.Media.RELATIVE_PATH)
+            proj.add(MediaStore.Images.Media.IS_PENDING)
         } else {
             @Suppress("DEPRECATION")
             proj.add(MediaStore.Images.Media.DATA)
@@ -494,9 +521,24 @@ object BillScreenshotObserver {
                     path.contains("截屏") || name.contains("截屏") || name.contains("screen_shot")
                 if (!isShot) return
 
-                lastProcessedMediaId.set(id)
+                // 澎湃 OS / Android 10+ 截屏刚写入时处于 IS_PENDING=1，绝不提前标记已处理，延后 450ms 等落盘再扫
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val pendingIdx = c.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
+                    if (pendingIdx >= 0 && c.getInt(pendingIdx) != 0) {
+                        scheduleFlushRetry(app, retryAttempt)
+                        return
+                    }
+                }
+
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                val parsed = BillOcrEngine.recognizeUriSync(app, uri) ?: return
+                val (decoded, parsed) = BillOcrEngine.recognizeUriWithStatusSync(app, uri)
+                if (!decoded) {
+                    // 文件流可能尚未完全 flush，延后重试，避免把这张截图永久跳过
+                    scheduleFlushRetry(app, retryAttempt)
+                    return
+                }
+                lastProcessedMediaId.set(id)
+                if (parsed == null) return
 
                 BillCaptureDispatcher.dispatch(
                     ctx = app,
