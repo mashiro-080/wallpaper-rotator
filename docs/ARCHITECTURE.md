@@ -1,6 +1,6 @@
 # 架构说明
 
-给后续维护 / 回档用的速查文档（同步至 **v3.39**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
+给后续维护 / 回档用的速查文档（同步至 **v3.40**）。全部源码位于 `app/src/main/java/com/pad8/wallpaper/`。
 
 ## 模块划分
 
@@ -37,7 +37,7 @@ filesDir/
   todos.json           待办清单
   memos.json           图文备忘录
   bill_ledgers.json    多账本配置
-  bill_records.json    记账明细流水
+  bill_records.json    记账明细流水和入账确认凭据
   bill_pending.json    「待确认支出」暂存池（捕获第 0 毫秒原子落盘）
   bill_capture_log.json 捕获诊断日志
   app_log.txt          异步运行日志
@@ -74,11 +74,13 @@ BillScreenshotObserver / 相册「识图记账」（纯离线 ML Kit 中文 OCR�
                                                                                                    │
                                                   在线无障碍上下文直拉（无障碍/OCR 0ms、通知 180ms、无进场动画）
                                                                                                    ▼
-                                                                           BillQuickConfirmActivity（独立空任务栈 + 原子消费锁）
+                                                                           BillQuickConfirmActivity（独立任务栈，复用主界面入账逻辑）
                                                                             ├─ 稳定前台 >= 350ms → 取消兜底，入账即自动撤销通知
                                                                             ├─ 未交互 < 1.8s 被支付结果页/小程序覆盖 → 220ms 自动重拉
                                                                             └─ 650ms 仍被拦截 → BillOverlayBanner 双通道悬浮条 + 单槽位通知
 ```
+
+`BillRepo` 在同一次原子写入中保存正式流水和待确认条目的 ID，再清理暂存池。若清理失败，重启后仍可用流水文件中的 ID 避免重复入账。仓库可读取旧版数组格式的流水，导出备份继续使用原有 JSON 格式。
 
 ## 关键设计决定
 

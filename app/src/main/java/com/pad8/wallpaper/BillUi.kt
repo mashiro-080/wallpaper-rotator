@@ -827,6 +827,7 @@ fun BillPage(
 
     if (showNewBill || editingBill != null || confirmingPending != null) {
         val pendingTarget = confirmingPending
+        var saving by remember { mutableStateOf(false) }
         BillRecordEditorDialog(
             initial = editingBill,
             initialPending = pendingTarget,
@@ -834,20 +835,18 @@ fun BillPage(
             prefs = prefs,
             ledgers = ledgers,
             activeLedgerId = activeLedgerId,
+            saving = saving,
             onDismiss = {
-                showNewBill = false
-                editingBill = null
-                confirmingPending = null
+                if (!saving) {
+                    showNewBill = false
+                    editingBill = null
+                    confirmingPending = null
+                }
             },
             onSaveNew = { ledgerIds, type, cents, cat, remark, channel, savePreset ->
-                showNewBill = false
-                confirmingPending = null
+                saving = true
                 scope.launch {
-                    val saved = withContext(Dispatchers.IO) {
-                        // 原子消费待确认支出：防止与悬浮确认窗倒计时/通知同时点击造成同一笔双入账
-                        if (pendingTarget != null && !repo.consumePendingBill(pendingTarget.id)) {
-                            return@withContext false
-                        }
+                    val result = withContext(Dispatchers.IO) {
                         repo.addRecordsToLedgers(
                             ledgerIds = ledgerIds,
                             type = type,
@@ -858,13 +857,19 @@ fun BillPage(
                             channel = channel,
                             timestamp = pendingTarget?.timestamp ?: System.currentTimeMillis(),
                             saveCustomAsPreset = savePreset,
-                            rememberMerchant = pendingTarget != null && pendingTarget.merchant.isNotBlank()
+                            rememberMerchant = pendingTarget != null && pendingTarget.merchant.isNotBlank(),
+                            pendingId = pendingTarget?.id
                         )
-                        true
+                    }
+                    saving = false
+                    if (result != BillSaveResult.WRITE_FAILED) {
+                        showNewBill = false
+                        confirmingPending = null
                     }
                     onShowMessage(
                         when {
-                            !saved -> "该笔支出已完成入账，已自动防重"
+                            result == BillSaveResult.WRITE_FAILED -> "账单保存失败，请重试"
+                            result == BillSaveResult.ALREADY_RESOLVED -> "该笔支出已处理，已自动防重"
                             pendingTarget != null && ledgerIds.size > 1 -> "已确认并分别记入 ${ledgerIds.size} 个账本"
                             pendingTarget != null -> "已确认记入账单"
                             ledgerIds.size > 1 -> "已分别记入 ${ledgerIds.size} 个账本"
@@ -2380,6 +2385,7 @@ private fun BillRecordEditorDialog(
     prefs: BillPrefs,
     ledgers: List<BillLedger>,
     activeLedgerId: String,
+    saving: Boolean,
     onDismiss: () -> Unit,
     onSaveNew: (
         ledgerIds: Set<String>,
@@ -2623,7 +2629,7 @@ private fun BillRecordEditorDialog(
             val cents = BillMoney.parseToCents(amountText)
             val finalCat = if (customMode) customCat.trim() else selectedCat
             TextButton(
-                enabled = cents != null && finalCat.isNotEmpty(),
+                enabled = !saving && cents != null && finalCat.isNotEmpty(),
                 onClick = {
                     val c = cents ?: return@TextButton
                     val savePresetFlag = customMode && saveAsPreset && customCat.isNotBlank()

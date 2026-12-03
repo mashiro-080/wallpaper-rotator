@@ -1,6 +1,6 @@
 # AGENTS.md — 给接手的 AI Agent 的项目说明
 
-> 读这一份就能接管本项目。最后更新：v3.39（2026-12-02）
+> 读这一份就能接管本项目。最后更新 v3.40（2026-12-03）
 
 ## 这是什么
 
@@ -58,7 +58,7 @@ $bt = "$root\tools\android-sdk\build-tools\35.0.0"
 | `MemoUi.kt` | 「记事」页（待办 + 图文备忘录 + 分类标签 + 弹窗）与设置页待办小组件外观设置卡 |
 | `TodoReminder.kt` | 待办定时通知提醒（`AlarmManager` + `TodoReminderReceiver`） |
 | `TodoWidget.kt` | 桌面待办小组件（2×2 / 4×2 / 2×4）、两段式勾选过渡、局部壁纸联动虚化、`QuickAddTodoActivity` |
-| `BillData.kt` | 记账仓库（`BillRepo`、`AtomicFile`、整数分金额、多账本独立副本、商户清洗/记忆、10 秒防重、JSON 备份）、`BillPrefs` |
+| `BillData.kt` | 记账仓库（`BillRepo`、`AtomicFile`、整数分金额、多账本独立副本、入账确认防重、商户清洗/记忆、JSON 备份）、`BillPrefs` |
 | `BillCapture.kt` | 微信/支付宝支出通知监听 + 可选无障碍精准识别 + 捕获分发器 + 模式 A 悬浮确认卡片（`BillQuickConfirmActivity`） |
 | `BillUi.kt` | 第 5 Tab「记账」流水筛选、版本 1 柔和卡片风 4 档时间统计（环形图 + 动态柱状图 + 大类细化全览/下钻）与设置页记账管理卡 |
 | `Data.kt` | 壁纸库（文件+JSON）、分组、`Prefs` 所有设置项 |

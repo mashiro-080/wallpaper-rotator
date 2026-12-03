@@ -441,11 +441,7 @@ fun MemoPage(
     fun toggleTodo(item: TodoItem) {
         scope.launch {
             withContext(Dispatchers.IO) {
-                val updated = repo.toggleTodo(item.id)
-                if (updated != null) {
-                    if (updated.done) TodoReminder.cancel(ctx, updated.id)
-                    else TodoReminder.schedule(ctx, updated)
-                }
+                repo.toggleTodo(item.id)
                 TodoWidgetCore.scheduleFastRefresh(ctx)
             }
         }
@@ -731,7 +727,7 @@ fun MemoPage(
                 editingTodo = null
                 scope.launch {
                     withContext(Dispatchers.IO) {
-                        val saved = if (old == null) {
+                        if (old == null) {
                             repo.addTodo(title, priority, pinned, catId, dueAt)
                         } else {
                             val u = old.copy(
@@ -742,10 +738,7 @@ fun MemoPage(
                                 dueAt = dueAt
                             )
                             repo.updateTodo(u)
-                            u
                         }
-                        if (saved.dueAt > 0L && !saved.done) TodoReminder.schedule(ctx, saved)
-                        else TodoReminder.cancel(ctx, saved.id)
                         TodoWidgetCore.scheduleFastRefresh(ctx)
                     }
                 }
@@ -755,7 +748,6 @@ fun MemoPage(
                     editingTodo = null
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            TodoReminder.cancel(ctx, target.id)
                             repo.deleteTodo(target.id)
                             TodoWidgetCore.scheduleFastRefresh(ctx)
                         }

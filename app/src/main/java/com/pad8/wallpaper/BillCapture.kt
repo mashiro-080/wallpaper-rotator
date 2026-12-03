@@ -596,16 +596,13 @@ object BillCaptureDispatcher {
         val app = ctx.applicationContext
         mainHandler.post {
             val active = activeDispatch
-            if (pendingId == null || active?.pending?.id == pendingId) {
-                pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingLaunchRunnable = null
-                pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-                pendingFallbackRunnable = null
-                if (pendingId == null || active?.pending?.id == pendingId) {
-                    activeDispatch = null
-                }
-                BillOverlayBanner.dismiss()
-            }
+            if (pendingId != null && active != null && active.pending.id != pendingId) return@post
+            pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingLaunchRunnable = null
+            pendingFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingFallbackRunnable = null
+            activeDispatch = null
+            BillOverlayBanner.dismiss()
             runCatching {
                 val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancel(NOTIF_ID_BILL_CAPTURE)
@@ -2290,15 +2287,8 @@ private fun BillQuickConfirmContent(
         }
         submitted = true
         scope.launch {
-            val saved = withContext(Dispatchers.IO) {
-                // 原子消费待确认条目：若同一笔已被其他弹窗/通知入账，则直接跳过写入，100% 防止重复记账
-                if (!isSim && pendingId.isNotEmpty() && !repo.consumePendingBill(pendingId)) {
-                    return@withContext false
-                }
-                if (!prefs.resetLedgerAfterConfirm) {
-                    prefs.lastSelectedLedgerIds = selectedLedgers
-                }
-                repo.addRecordsToLedgers(
+            val result = withContext(Dispatchers.IO) {
+                val saveResult = repo.addRecordsToLedgers(
                     ledgerIds = selectedLedgers,
                     type = BillRecord.TYPE_EXPENSE,
                     amountCents = cents,
@@ -2308,15 +2298,25 @@ private fun BillQuickConfirmContent(
                     channel = channel,
                     timestamp = originalTimestamp,
                     saveCustomAsPreset = customMode && saveAsPreset && customCatInput.isNotBlank(),
-                    rememberMerchant = rememberMerchant
+                    rememberMerchant = rememberMerchant,
+                    pendingId = pendingId.takeIf { it.isNotEmpty() }
                 )
-                if (isSim && pendingId.isNotEmpty()) {
-                    repo.removePendingBill(pendingId)
+                if (saveResult == BillSaveResult.SAVED && !prefs.resetLedgerAfterConfirm) {
+                    prefs.lastSelectedLedgerIds = selectedLedgers
                 }
-                true
+                saveResult
             }
-            if (!saved) {
-                Toast.makeText(ctx, "该笔支出已入账，已自动防重", Toast.LENGTH_SHORT).show()
+            when (result) {
+                BillSaveResult.WRITE_FAILED -> {
+                    paused = true
+                    submitted = false
+                    Toast.makeText(ctx, "账单保存失败，请重试", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                BillSaveResult.ALREADY_RESOLVED -> {
+                    Toast.makeText(ctx, "该笔支出已处理，已自动防重", Toast.LENGTH_SHORT).show()
+                }
+                BillSaveResult.SAVED -> Unit
             }
             onDone()
         }

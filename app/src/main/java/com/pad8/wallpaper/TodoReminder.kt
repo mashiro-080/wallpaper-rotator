@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 
 /** 待办事项定时提醒：复用 AlarmManager 精确闹钟 + 系统通知 */
@@ -15,21 +16,22 @@ object TodoReminder {
 
     const val ACTION_REMIND = "com.pad8.wallpaper.ACTION_TODO_REMIND"
     private const val CHANNEL_ID = "bizhi_todo_reminder"
-    private const val EXTRA_ID = "todo_id"
-    private const val EXTRA_TITLE = "todo_title"
+    internal const val EXTRA_ID = "todo_id"
+    internal const val EXTRA_DUE_AT = "todo_due_at"
+    private const val REQUEST_CODE = 30000
 
-    private fun requestCodeFor(id: String): Int = 30000 + (id.hashCode() and 0x7FFF)
-
-    private fun pendingIntent(ctx: Context, id: String, title: String): PendingIntent {
+    private fun pendingIntent(ctx: Context, id: String, dueAt: Long? = null): PendingIntent? {
         val intent = Intent(ctx, TodoReminderReceiver::class.java)
             .setAction(ACTION_REMIND)
+            .setData(Uri.fromParts("violet-todo", id, null))
             .putExtra(EXTRA_ID, id)
-            .putExtra(EXTRA_TITLE, title)
+        if (dueAt != null) intent.putExtra(EXTRA_DUE_AT, dueAt)
+        val flags = if (dueAt == null) PendingIntent.FLAG_NO_CREATE else PendingIntent.FLAG_UPDATE_CURRENT
         return PendingIntent.getBroadcast(
             ctx,
-            requestCodeFor(id),
+            REQUEST_CODE,
             intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            flags or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
@@ -39,7 +41,7 @@ object TodoReminder {
             return
         }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pi = pendingIntent(ctx, item.id, item.title)
+        val pi = pendingIntent(ctx, item.id, item.dueAt) ?: return
         val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
         try {
             if (exact) {
@@ -60,7 +62,9 @@ object TodoReminder {
     fun cancel(ctx: Context, id: String) {
         try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            am.cancel(pendingIntent(ctx, id, ""))
+            val pi = pendingIntent(ctx, id) ?: return
+            am.cancel(pi)
+            pi.cancel()
         } catch (t: Throwable) {
             // 忽略
         }
@@ -68,10 +72,11 @@ object TodoReminder {
 
     /** 开机或应用更新后，把未完成且未过期的提醒重新排上 */
     fun rescheduleAll(ctx: Context) {
-        val now = System.currentTimeMillis()
-        MemoRepo.get(ctx).loadTodos()
-            .filter { !it.done && it.dueAt > now }
-            .forEach { schedule(ctx, it) }
+        val repo = MemoRepo.get(ctx)
+        synchronized(repo) {
+            val now = System.currentTimeMillis()
+            repo.loadTodos().forEach { if (!it.done && it.dueAt > now) schedule(ctx, it) }
+        }
     }
 
     fun notifyNow(ctx: Context, id: String, title: String) {
@@ -91,7 +96,7 @@ object TodoReminder {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             val contentPi = PendingIntent.getActivity(
                 ctx,
-                requestCodeFor(id),
+                REQUEST_CODE,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -108,7 +113,7 @@ object TodoReminder {
                 .setAutoCancel(true)
                 .setContentIntent(contentPi)
                 .build()
-            nm.notify(requestCodeFor(id), n)
+            nm.notify(id, REQUEST_CODE, n)
         } catch (t: Throwable) {
             AppLog.d(ctx, "todo", "发送待办通知失败", t)
         }
@@ -117,16 +122,19 @@ object TodoReminder {
 
 class TodoReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != TodoReminder.ACTION_REMIND) return
         val ctx = context.applicationContext
-        val id = intent.getStringExtra("todo_id") ?: return
-        val fallbackTitle = intent.getStringExtra("todo_title") ?: "有待办事项到期"
+        val id = intent.getStringExtra(TodoReminder.EXTRA_ID) ?: return
+        val scheduledDueAt = intent.getLongExtra(TodoReminder.EXTRA_DUE_AT, 0L)
         val pending = goAsync()
         AppExecutors.bg.execute {
             try {
                 val item = MemoRepo.get(ctx).loadTodos().firstOrNull { it.id == id }
-                // 已完成或已删除的待办不再弹出过时通知
-                if (item != null && !item.done) {
-                    TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { fallbackTitle })
+                // 升级前已排定的闹钟没有时间戳，仍以当前待办的到期时间检查。
+                if (item != null && !item.done && item.dueAt in 1L..System.currentTimeMillis() &&
+                    (scheduledDueAt == 0L || scheduledDueAt == item.dueAt)
+                ) {
+                    TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { "有待办事项到期" })
                 }
             } catch (t: Throwable) {
                 AppLog.d(ctx, "todo", "处理提醒广播异常", t)

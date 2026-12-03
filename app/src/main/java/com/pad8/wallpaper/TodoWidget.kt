@@ -120,8 +120,6 @@ object TodoWidgetCore {
         }
         val updated = repo.toggleTodo(todoId)
         if (updated != null) {
-            if (updated.done) TodoReminder.cancel(app, updated.id)
-            else TodoReminder.schedule(app, updated)
             AppLog.d(app, "todo_widget", "勾选 ${updated.title} -> done=${updated.done}")
         }
         // 第 1 阶段：保持原位，立刻显示打勾/取消与未完成计数变化

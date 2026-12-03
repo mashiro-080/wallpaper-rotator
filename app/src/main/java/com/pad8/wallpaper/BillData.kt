@@ -4,9 +4,12 @@ import android.content.Context
 import android.util.AtomicFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -60,6 +63,8 @@ data class PendingBill(
     val timestamp: Long = System.currentTimeMillis(),
     val sourceTag: String = "自动捕获"
 )
+
+internal enum class BillSaveResult { SAVED, ALREADY_RESOLVED, WRITE_FAILED }
 
 /** 最近 30 条通知/无障碍/OCR 捕获诊断日志，方便在小米澎湃 OS 排查新文案 */
 data class BillCaptureLogEntry(
@@ -197,6 +202,7 @@ class BillRepo private constructor(private val ctx: Context) {
     private var ledgersCache: List<BillLedger>? = null
     private var catsCache: List<BillCategory>? = null
     private var recordsCache: List<BillRecord>? = null
+    private var confirmedPendingIds: Set<String> = emptySet()
     private var memoryCache: MutableMap<String, String>? = null
     private var pendingCache: List<PendingBill>? = null
 
@@ -222,16 +228,23 @@ class BillRepo private constructor(private val ctx: Context) {
         }
     }
 
-    private fun writeJson(f: File, text: String) {
+    private fun writeJson(f: File, text: String): Boolean {
         val af = AtomicFile(f)
         var out: java.io.FileOutputStream? = null
         try {
             out = af.startWrite()
             out.write(text.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
             af.finishWrite(out)
+            out = null
+            if (!f.isFile || File(f.path + ".new").exists() || File(f.path + ".bak").exists()) {
+                throw IOException("Atomic write did not finish for ${f.name}")
+            }
+            return true
         } catch (t: Throwable) {
-            if (out != null) af.failWrite(out)
+            out?.let { runCatching { af.failWrite(it) } }
             AppLog.d(ctx, "bill", "写入 ${f.name} 失败", t)
+            return false
         }
     }
 
@@ -242,23 +255,30 @@ class BillRepo private constructor(private val ctx: Context) {
         while (captureLogs.size > 30) {
             runCatching { captureLogs.removeAt(captureLogs.size - 1) }
         }
-        _revision.value += 1L
+        _revision.update { it + 1L }
     }
 
     fun getCaptureLogs(): List<BillCaptureLogEntry> = captureLogs.toList()
 
     fun clearCaptureLogs() {
         captureLogs.clear()
-        _revision.value += 1L
+        _revision.update { it + 1L }
     }
 
     // ---------- 待确认支出暂存池（捕获即落盘，确认后消单） ----------
 
     @Synchronized
     fun loadPendingBills(): List<PendingBill> {
-        pendingCache?.let { return it }
-        val text = readJson(pendingFile) ?: return emptyList<PendingBill>().also { pendingCache = it }
-        val loaded = try {
+        val items = pendingCache ?: readPendingBillsLocked().also { pendingCache = it }
+        if (items.isEmpty()) return items
+        loadRecords()
+        if (confirmedPendingIds.isEmpty()) return items
+        return items.filterNot { it.id in confirmedPendingIds }
+    }
+
+    private fun readPendingBillsLocked(): List<PendingBill> {
+        val text = readJson(pendingFile) ?: return emptyList()
+        return try {
             val arr = JSONArray(text)
             val out = ArrayList<PendingBill>(arr.length())
             for (i in 0 until arr.length()) {
@@ -283,11 +303,9 @@ class BillRepo private constructor(private val ctx: Context) {
             backupCorruptFile(pendingFile)
             emptyList()
         }
-        pendingCache = loaded
-        return loaded
     }
 
-    private fun savePendingLocked(items: List<PendingBill>) {
+    private fun savePendingLocked(items: List<PendingBill>): Boolean {
         val sorted = items.sortedByDescending { it.timestamp }.take(100)
         val arr = JSONArray()
         sorted.forEach { p ->
@@ -302,9 +320,12 @@ class BillRepo private constructor(private val ctx: Context) {
                     .put("sourceTag", p.sourceTag)
             )
         }
-        writeJson(pendingFile, arr.toString())
+        if (!writeJson(pendingFile, arr.toString())) return false
         pendingCache = sorted
-        _revision.value += 1L
+        // 暂存文件已清除确认过的条目，下次改写流水时可以丢弃确认凭据。
+        confirmedPendingIds = emptySet()
+        _revision.update { it + 1L }
+        return true
     }
 
     @Synchronized
@@ -333,7 +354,12 @@ class BillRepo private constructor(private val ctx: Context) {
             timestamp = timestamp,
             sourceTag = sourceTag.ifBlank { "自动捕获" }
         )
-        savePendingLocked(listOf(item) + cur)
+        val next = listOf(item) + cur
+        if (!savePendingLocked(next)) {
+            // 暂存写盘失败时仍可在当前进程弹出确认，并尝试直接写入正式账单。
+            pendingCache = next.take(100)
+            _revision.update { it + 1L }
+        }
         return item
     }
 
@@ -351,33 +377,19 @@ class BillRepo private constructor(private val ctx: Context) {
         return loadPendingBills().any { it.id == id }
     }
 
-    /** 原子消费待确认条目：若仍在池中则移除并返回 true；若已被其他弹窗/通知入账则返回 false，彻底杜绝同一笔多次入账 */
-    @Synchronized
-    fun consumePendingBill(id: String): Boolean {
-        if (id.isEmpty()) return true
-        val cur = loadPendingBills()
-        val next = cur.filterNot { it.id == id }
-        if (next.size == cur.size) return false
-        savePendingLocked(next)
-        BillCaptureDispatcher.onPendingResolved(ctx, id)
-        return true
-    }
-
     @Synchronized
     fun removePendingBill(id: String) {
         if (id.isEmpty()) return
         val cur = loadPendingBills()
         val next = cur.filterNot { it.id == id }
-        if (next.size != cur.size) {
-            savePendingLocked(next)
+        if (next.size != cur.size && savePendingLocked(next)) {
             BillCaptureDispatcher.onPendingResolved(ctx, id)
         }
     }
 
     @Synchronized
     fun clearPendingBills() {
-        if (loadPendingBills().isNotEmpty()) {
-            savePendingLocked(emptyList())
+        if (loadPendingBills().isNotEmpty() && savePendingLocked(emptyList())) {
             BillCaptureDispatcher.onPendingResolved(ctx, null)
         }
     }
@@ -416,7 +428,7 @@ class BillRepo private constructor(private val ctx: Context) {
         }
         writeJson(ledgersFile, arr.toString())
         ledgersCache = list
-        _revision.value += 1L
+        _revision.update { it + 1L }
     }
 
     @Synchronized
@@ -509,7 +521,7 @@ class BillRepo private constructor(private val ctx: Context) {
         }
         writeJson(categoriesFile, arr.toString())
         catsCache = list
-        _revision.value += 1L
+        _revision.update { it + 1L }
     }
 
     /** 按设置决定是否根据使用频率自动降序排前 */
@@ -661,7 +673,8 @@ class BillRepo private constructor(private val ctx: Context) {
         recordsCache?.let { return it }
         val text = readJson(recordsFile) ?: return emptyList<BillRecord>().also { recordsCache = it }
         val loaded = try {
-            val arr = JSONArray(text)
+            val root = JSONTokener(text).nextValue()
+            val arr = if (root is JSONObject) root.getJSONArray("records") else root as JSONArray
             val out = ArrayList<BillRecord>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
@@ -679,6 +692,13 @@ class BillRepo private constructor(private val ctx: Context) {
                     )
                 )
             }
+            if (root is JSONObject) {
+                root.optJSONArray("confirmedPendingIds")?.let { ids ->
+                    confirmedPendingIds = (0 until ids.length()).mapNotNull { index ->
+                        ids.optString(index).takeIf { it.isNotBlank() }
+                    }.toSet()
+                }
+            }
             out.sortedByDescending { it.timestamp }
         } catch (t: Throwable) {
             backupCorruptFile(recordsFile)
@@ -688,7 +708,10 @@ class BillRepo private constructor(private val ctx: Context) {
         return loaded
     }
 
-    private fun saveRecordsLocked(items: List<BillRecord>) {
+    private fun saveRecordsLocked(
+        items: List<BillRecord>,
+        pendingIds: Set<String> = confirmedPendingIds
+    ): Boolean {
         val sorted = items.sortedByDescending { it.timestamp }
         val arr = JSONArray()
         sorted.forEach { r ->
@@ -705,9 +728,16 @@ class BillRepo private constructor(private val ctx: Context) {
                     .put("timestamp", r.timestamp)
             )
         }
-        writeJson(recordsFile, arr.toString())
+        // 确认凭据和流水在同一次原子写入中提交，重启后也能识别已入账的暂存条目。
+        val json = if (pendingIds.isEmpty()) arr.toString() else JSONObject()
+            .put("records", arr)
+            .put("confirmedPendingIds", JSONArray(pendingIds))
+            .toString()
+        if (!writeJson(recordsFile, json)) return false
         recordsCache = sorted
-        _revision.value += 1L
+        confirmedPendingIds = pendingIds
+        _revision.update { it + 1L }
+        return true
     }
 
     /**
@@ -717,7 +747,7 @@ class BillRepo private constructor(private val ctx: Context) {
      * - 仅对本次记账累加 1 次分类使用频率（不因勾选多账本而重复翻倍频率）。
      */
     @Synchronized
-    fun addRecordsToLedgers(
+    internal fun addRecordsToLedgers(
         ledgerIds: Collection<String>,
         type: String,
         amountCents: Long,
@@ -727,22 +757,19 @@ class BillRepo private constructor(private val ctx: Context) {
         channel: String,
         timestamp: Long = System.currentTimeMillis(),
         saveCustomAsPreset: Boolean = false,
-        rememberMerchant: Boolean = true
-    ): List<BillRecord> {
+        rememberMerchant: Boolean = true,
+        pendingId: String? = null
+    ): BillSaveResult {
+        val pending = if (pendingId == null) emptyList() else loadPendingBills()
+        if (pendingId != null && pending.none { it.id == pendingId }) {
+            return BillSaveResult.ALREADY_RESOLVED
+        }
         val cleanCat = categoryName.trim().ifEmpty { if (type == BillRecord.TYPE_INCOME) "其他收入" else "其他" }
         val cleanRemark = remark.trim()
         val cleanMerchant = MerchantCleaner.clean(merchant)
         val validLedgers = loadLedgers().map { it.id }.toSet()
         val targetLedgers = ledgerIds.filter { it in validLedgers }.distinct().ifEmpty { listOf(loadLedgers().first().id) }
         val isIncome = (type == BillRecord.TYPE_INCOME)
-
-        if (saveCustomAsPreset) {
-            addCategory(cleanCat, isIncome = isIncome)
-        }
-        incrementCategoryUseLocked(cleanCat, isIncome = isIncome)
-        if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
-            rememberMerchant(cleanMerchant, cleanCat)
-        }
 
         val created = targetLedgers.map { lid ->
             BillRecord(
@@ -757,8 +784,19 @@ class BillRepo private constructor(private val ctx: Context) {
                 timestamp = timestamp
             )
         }
-        saveRecordsLocked(loadRecords() + created)
-        return created
+        val all = loadRecords()
+        val pendingIds = if (pendingId == null) confirmedPendingIds else confirmedPendingIds + pendingId
+        if (!saveRecordsLocked(all + created, pendingIds)) return BillSaveResult.WRITE_FAILED
+        if (pendingId != null) {
+            savePendingLocked(pending.filterNot { it.id == pendingId })
+            BillCaptureDispatcher.onPendingResolved(ctx, pendingId)
+        }
+        if (saveCustomAsPreset) addCategory(cleanCat, isIncome = isIncome)
+        incrementCategoryUseLocked(cleanCat, isIncome = isIncome)
+        if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
+            rememberMerchant(cleanMerchant, cleanCat)
+        }
+        return BillSaveResult.SAVED
     }
 
     @Synchronized
@@ -935,7 +973,7 @@ class BillRepo private constructor(private val ctx: Context) {
                         addedRecs++
                     }
                 }
-                saveRecordsLocked(cur)
+                if (!saveRecordsLocked(cur)) return false to "导入失败：账单写入失败，请重试"
             }
 
             val mObj = root.optJSONObject("merchantMemory")

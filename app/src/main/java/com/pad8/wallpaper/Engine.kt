@@ -37,8 +37,9 @@ object WallpaperSetter {
     private const val JPEG_QUALITY = 92
 
     /** 裁剪结果会缓存成一张 JPEG，设壁纸时直接复用，省掉每次重解码 + 重新编码 */
-    fun cropCacheFile(ctx: Context, file: File): File {
-        val target = targetSize(ctx)
+    fun cropCacheFile(ctx: Context, file: File): File = cropCacheFile(ctx, file, targetSize(ctx))
+
+    private fun cropCacheFile(ctx: Context, file: File, target: Pair<Int, Int>): File {
         val dir = File(ctx.cacheDir, "cropped").apply { if (!exists()) mkdirs() }
         // v3：缓存 key 带上比例方向，手机和平板不会互相串用
         val tag = if (target.first > target.second) "L" else "P"
@@ -50,14 +51,14 @@ object WallpaperSetter {
         try {
             if (!file.exists()) return
             // 走带锁的 ensureCropped，避免和点击确认时的裁剪同时写同一个临时文件
-            ensureCropped(ctx, file, cropCacheFile(ctx, file))
+            val target = targetSize(ctx)
+            ensureCropped(ctx, file, cropCacheFile(ctx, file, target), target)
         } catch (t: Throwable) {
             AppLog.d(ctx, "set", "预热失败", t)
         }
     }
 
-    private fun buildCropped(ctx: Context, file: File, out: File): Boolean {
-        val target = targetSize(ctx)
+    private fun buildCropped(ctx: Context, file: File, out: File, target: Pair<Int, Int>): Boolean {
         val bmp = try {
             decodeAndCrop(file, target.first, target.second)
         } catch (t: Throwable) {
@@ -67,24 +68,17 @@ object WallpaperSetter {
         // 先写临时文件再改名，避免中途失败留下半张图
         val tmp = File(out.path + ".tmp")
         return try {
-            tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
-            if (tmp.length() <= 0L) {
-                tmp.delete()
-                return false
-            }
-            out.delete()
-            if (!tmp.renameTo(out)) {
-                // 改名失败（极少见）就退化成直接拷贝
-                tmp.inputStream().use { input -> out.outputStream().use { output -> input.copyTo(output) } }
-                tmp.delete()
-            }
+            val written = tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
+            if (!written || tmp.length() <= 0L) return false
+            // 组件也会读取这个文件，只发布完整的 JPEG。
+            android.system.Os.rename(tmp.absolutePath, out.absolutePath)
             trimCache(out.parentFile)
-            out.length() > 0
+            true
         } catch (t: Throwable) {
             AppLog.d(ctx, "set", "写裁剪缓存失败", t)
-            tmp.delete()
             false
         } finally {
+            tmp.delete()
             bmp.recycle()
         }
     }
@@ -104,9 +98,12 @@ object WallpaperSetter {
 
     /** 同一时刻只允许一个线程处理裁剪，避免弹窗预热和点击切换同时写同一张缓存 */
     @Synchronized
-    private fun ensureCropped(ctx: Context, file: File, out: File): Boolean {
-        if (out.exists() && out.length() > 0L) return true
-        return buildCropped(ctx, file, out)
+    private fun ensureCropped(ctx: Context, file: File, out: File, target: Pair<Int, Int>): Boolean {
+        if (out.length() > 0L) {
+            out.setLastModified(System.currentTimeMillis())
+            return true
+        }
+        return buildCropped(ctx, file, out, target)
     }
 
     fun apply(ctx: Context, file: File, alsoLock: Boolean): Pair<Boolean, String> {
@@ -115,9 +112,10 @@ object WallpaperSetter {
             return false to "壁纸文件不见了，请重新添加"
         }
         val t0 = SystemClock.elapsedRealtime()
-        val cropped = cropCacheFile(ctx, file)
+        val target = targetSize(ctx)
+        val cropped = cropCacheFile(ctx, file, target)
         val cached = cropped.exists() && cropped.length() > 0L
-        if (!ensureCropped(ctx, file, cropped)) {
+        if (!ensureCropped(ctx, file, cropped, target)) {
             return false to "图片读取失败"
         }
         val t1 = SystemClock.elapsedRealtime()
@@ -150,7 +148,7 @@ object WallpaperSetter {
             // 缓存文件万一坏了，删掉重来一次；仍失败就走老的位图路径兜底
             AppLog.d(ctx, "set", "流式设置失败，尝试回退", t)
             cropped.delete()
-            if (ensureCropped(ctx, file, cropped)) {
+            if (ensureCropped(ctx, file, cropped, target)) {
                 try {
                     val wm = WallpaperManager.getInstance(ctx)
                     cropped.inputStream().use { wm.setStream(it, null, true, WallpaperManager.FLAG_SYSTEM) }
@@ -427,15 +425,16 @@ object Switcher {
                 Scheduler.cancelAllPending(ctx)
                 return false to "自动切换已暂停"
             }
+            val nextAt = prefs.nextAt
+            if (nextAt > now) {
+                AppLog.d(ctx, "switch", "闸门跳过：来源=$source，距离预定还有 ${(nextAt - now) / 1000} 秒")
+                return false to "还没到切换时间，跳过"
+            }
             // 屏幕亮着时先不换，避免系统刷壁纸把用户正在看的画面闪黑
             if (prefs.onlyWhenScreenOff && Scheduler.isScreenOn(ctx)) {
                 AppLog.d(ctx, "switch", "屏幕亮着，等锁屏后再切（来源=$source）")
                 Scheduler.scheduleIdleSwitch(ctx)
                 return false to "屏幕亮着，锁屏后切换"
-            }
-            if (prefs.nextAt > 0 && now < prefs.nextAt - 30_000L) {
-                AppLog.d(ctx, "switch", "闸门跳过：来源=$source，距离预定还有 ${(prefs.nextAt - now) / 1000} 秒")
-                return false to "还没到切换时间，跳过"
             }
         }
         AppLog.d(ctx, "switch", "开始切换：来源=$source，强制=$force")
@@ -598,8 +597,8 @@ object Scheduler {
     private const val UNIQUE_BACKUP = "bizhi_backup_switch_unique"
     private const val ALARM_REQUEST = 1001
 
-    @Volatile private var lastArmedAt: Long = 0L
-    @Volatile private var legacyCleaned: Boolean = false
+    private var lastArmedAt: Long = 0L
+    private var legacyCleaned: Boolean = false
 
     fun intervalMs(prefs: Prefs): Long =
         prefs.intervalMinutes.coerceIn(1, 24 * 60 * 30) * 60_000L
@@ -622,7 +621,7 @@ object Scheduler {
     }
 
     /** 排到指定时刻：主精确闹钟 + 省电兜底（具备精确闹钟权限时兜底延后 15 分钟，避免闹钟成功后 60 秒二次唤醒 CPU） */
-    fun armAt(ctx: Context, at: Long) {
+    private fun armAt(ctx: Context, at: Long) {
         val delay = (at - System.currentTimeMillis()).coerceAtLeast(0L)
         val exact = armAlarm(ctx, delay, at)
         val backupPadMs = if (exact) 15 * 60_000L else 60_000L
@@ -680,6 +679,7 @@ object Scheduler {
     }
 
     /** 换完一张：重新算下一次 */
+    @Synchronized
     fun afterSwitch(ctx: Context) {
         val prefs = Prefs(ctx)
         if (!prefs.autoSwitch) {
@@ -723,7 +723,10 @@ object Scheduler {
      * 到点但屏幕亮着：挂一个「设备空闲才执行」的任务。
      * 用户锁屏后系统进入空闲，才真正写壁纸——不会在他用手机时黑屏。
      */
+    @Synchronized
     fun scheduleIdleSwitch(ctx: Context) {
+        val prefs = Prefs(ctx)
+        if (!prefs.autoSwitch || !prefs.onlyWhenScreenOff || prefs.nextAt > System.currentTimeMillis()) return
         try {
             val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
             val comp = ComponentName(ctx, IdleSwitchJobService::class.java)
@@ -732,14 +735,17 @@ object Scheduler {
                 .setPersisted(true)
                 .setOverrideDeadline(6 * 3600_000L) // 最迟 6 小时后兜底执行一次
                 .build()
-            js.schedule(job)
-            AppLog.d(ctx, "idle", "已挂空闲任务：锁屏后立刻补切换")
+            if (js.schedule(job) == JobScheduler.RESULT_SUCCESS) {
+                AppLog.d(ctx, "idle", "已挂空闲任务：锁屏后补切换")
+            } else {
+                AppLog.d(ctx, "idle", "系统拒绝排空闲切换任务")
+            }
         } catch (t: Throwable) {
             AppLog.d(ctx, "idle", "挂空闲任务失败", t)
         }
     }
 
-    fun cancelIdleSwitch(ctx: Context) {
+    private fun cancelIdleSwitch(ctx: Context) {
         try {
             val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
             js?.cancel(IDLE_JOB_ID)
@@ -749,15 +755,19 @@ object Scheduler {
     }
 
     /** 对外暴露：取消所有待执行的排期（暂停时用） */
+    @Synchronized
     fun cancelAllPending(ctx: Context) {
-        cancelPending(ctx, Prefs(ctx))
+        val prefs = Prefs(ctx)
+        if (!prefs.autoSwitch) cancelPending(ctx, prefs)
     }
 
     /** 自动切换总开关 */
+    @Synchronized
     fun setAuto(ctx: Context, enabled: Boolean) {
         val prefs = Prefs(ctx)
         prefs.autoSwitch = enabled
         if (enabled) {
+            cancelIdleSwitch(ctx)
             val due = nextDueAt(prefs)
             prefs.nextAt = due
             armAt(ctx, due)
@@ -769,6 +779,7 @@ object Scheduler {
     }
 
     /** 用户改了设置：取消旧兜底任务，重新算下一次 */
+    @Synchronized
     fun reschedule(ctx: Context) {
         val prefs = Prefs(ctx)
         try {
@@ -780,6 +791,7 @@ object Scheduler {
             cancelPending(ctx, prefs)
             return
         }
+        cancelIdleSwitch(ctx)
         val due = nextDueAt(prefs)
         prefs.nextAt = due
         AppLog.d(ctx, "sched", "设置变更，重排到 ${AppLog.time(due)}")
@@ -788,6 +800,14 @@ object Scheduler {
 
     /** App 启动 / 回到前台 / 开机时调用：该补的补，已排好的不重复写库省电 */
     suspend fun ensure(ctx: Context, forceRearm: Boolean = false) {
+        if (ensureScheduled(ctx, forceRearm)) {
+            withContext(Dispatchers.IO) { Switcher.run(ctx, "补跑") }
+        }
+    }
+
+    /** 返回是否已到切换时间。释放调度锁后再交由 Switcher 执行。 */
+    @Synchronized
+    private fun ensureScheduled(ctx: Context, forceRearm: Boolean): Boolean {
         if (!legacyCleaned) {
             legacyCleaned = true
             runCatching { WorkManager.getInstance(ctx).cancelAllWorkByTag("bizhi_switch_chain") }
@@ -796,7 +816,7 @@ object Scheduler {
         val prefs = Prefs(ctx)
         if (!prefs.autoSwitch) {
             if (prefs.nextAt > 0L || lastArmedAt > 0L) cancelPending(ctx, prefs)
-            return
+            return false
         }
         val now = System.currentTimeMillis()
         val next = prefs.nextAt
@@ -806,16 +826,19 @@ object Scheduler {
                 prefs.nextAt = due
                 armAt(ctx, due)
             }
-            next <= now -> withContext(Dispatchers.IO) { Switcher.run(ctx, "补跑") }
+            next <= now -> return true
             forceRearm || lastArmedAt != next -> armAt(ctx, next)
             else -> Unit // 已排好且未到点，跳过重复写 AlarmManager / WorkManager 省电
         }
+        return false
     }
 
     /** 立刻排一个 N 秒后的闹钟，用来验证锁屏后能不能自己换 */
+    @Synchronized
     fun testIn(ctx: Context, seconds: Int) {
         val prefs = Prefs(ctx)
         val ms = seconds * 1000L
+        cancelIdleSwitch(ctx)
         prefs.nextAt = System.currentTimeMillis() + ms
         AppLog.d(ctx, "sched", "${seconds} 秒后测试一次")
         armAt(ctx, prefs.nextAt)

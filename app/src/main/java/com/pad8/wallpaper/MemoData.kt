@@ -180,13 +180,18 @@ class MemoRepo private constructor(private val ctx: Context) {
             doneAt = 0L
         )
         saveTodos(loadTodos() + item)
+        if (item.dueAt > 0L) TodoReminder.schedule(ctx, item)
         return item
     }
 
     @Synchronized
     fun updateTodo(updated: TodoItem) {
-        val list = loadTodos().map { if (it.id == updated.id) updated else it }
-        saveTodos(list)
+        val all = loadTodos()
+        val current = all.firstOrNull { it.id == updated.id } ?: return
+        // 编辑弹窗打开期间，桌面小组件仍可能修改勾选状态。
+        val next = updated.copy(done = current.done, doneAt = current.doneAt)
+        saveTodos(all.map { if (it.id == next.id) next else it })
+        TodoReminder.schedule(ctx, next)
     }
 
     @Synchronized
@@ -199,7 +204,10 @@ class MemoRepo private constructor(private val ctx: Context) {
                 t.copy(done = nextDone, doneAt = if (nextDone) now else 0L).also { result = it }
             } else t
         }
-        if (result != null) saveTodos(list)
+        result?.let {
+            saveTodos(list)
+            TodoReminder.schedule(ctx, it)
+        }
         return result
     }
 
