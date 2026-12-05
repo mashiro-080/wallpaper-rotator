@@ -9,7 +9,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
-import java.io.IOException
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -145,23 +144,52 @@ object MerchantCleaner {
     }
 }
 
-/** 跨通道防重引擎：同渠道与跨渠道统一 5 秒防重 + 转账详情 12 小时时间指纹防重，兼顾不重弹与连续快速付款 */
+/** 按渠道记住最近处理的结果页，在看到新付款时才清除该渠道记录。 */
+internal class BillResultGuard {
+    private data class Receipt(val cents: Long, val detailKey: String)
+    private val results = HashMap<String, Receipt>()
+
+    @Synchronized
+    fun remember(channel: String, cents: Long, detailKey: String) {
+        results[channel] = Receipt(cents, detailKey)
+    }
+
+    @Synchronized
+    fun matches(channel: String, cents: Long, detailKey: String): Boolean {
+        val receipt = results[channel] ?: return false
+        return receipt.cents == cents &&
+            (receipt.detailKey.isEmpty() || detailKey.isEmpty() || receipt.detailKey == detailKey)
+    }
+
+    @Synchronized
+    fun beginPayment(channel: String) {
+        results.remove(channel)
+    }
+}
+
+/** 短时间内合并同一笔的多来源捕获，详情指纹另外保留 12 小时。 */
 object BillDeduplicator {
-    private const val SAME_CHANNEL_WINDOW_MS = 5_000L
-    private const val CROSS_CHANNEL_WINDOW_MS = 5_000L
+    private const val RECENT_WINDOW_MS = 5_000L
     private const val DETAIL_FINGERPRINT_WINDOW_MS = 12L * 60L * 60L * 1000L // 12 小时内同一笔转账时间指纹不重复触发
-    private data class Entry(val channel: String, val amountCents: Long, val time: Long)
+    private data class Entry(val channel: String, val amountCents: Long, val time: Long, var notificationId: String?, var detailKey: String)
     private val recent = ArrayDeque<Entry>()
     private val detailFingerprints = LinkedHashMap<String, Long>()
+
+    private fun detailKind(key: String): String = when {
+        key.startsWith("payment:") -> "payment"
+        key.startsWith("red-packet:") -> "red-packet"
+        else -> "transfer"
+    }
 
     @Synchronized
     fun shouldAccept(
         channel: String,
         amountCents: Long,
         detailKey: String = "",
-        now: Long = System.currentTimeMillis()
+        notificationId: String? = null,
+        now: Long = System.nanoTime() / 1_000_000L
     ): Boolean {
-        while (recent.isNotEmpty() && now - recent.first().time > SAME_CHANNEL_WINDOW_MS) {
+        while (recent.isNotEmpty() && now - recent.first().time > RECENT_WINDOW_MS) {
             recent.removeFirst()
         }
         if (detailKey.isNotEmpty()) {
@@ -172,14 +200,26 @@ object BillDeduplicator {
             val fpKey = "$channel|$amountCents|$detailKey"
             if (fpKey in detailFingerprints) return false
         }
-        val dup = recent.any { e ->
-            e.amountCents == amountCents && (
-                (e.channel == channel && (now - e.time) <= SAME_CHANNEL_WINDOW_MS) ||
-                    (e.channel != channel && (now - e.time) <= CROSS_CHANNEL_WINDOW_MS)
-                )
+        val duplicate = recent.lastOrNull { entry ->
+            val compatibleChannel = entry.channel == channel ||
+                entry.channel == BillRecord.CHANNEL_BANK || channel == BillRecord.CHANNEL_BANK
+            val distinctNotices = entry.channel == channel && entry.notificationId != null &&
+                notificationId != null && entry.notificationId != notificationId
+            val distinctDetails = entry.channel == channel && entry.detailKey.isNotEmpty() && detailKey.isNotEmpty() &&
+                detailKind(entry.detailKey) == detailKind(detailKey) && entry.detailKey != detailKey
+            entry.amountCents == amountCents && compatibleChannel && !distinctNotices && !distinctDetails
         }
-        if (dup) return false
-        recent.addLast(Entry(channel, amountCents, now))
+        if (duplicate != null) {
+            if (duplicate.channel == channel) {
+                if (duplicate.notificationId == null) duplicate.notificationId = notificationId
+                if (duplicate.detailKey.isEmpty() && detailKey.isNotEmpty()) {
+                    duplicate.detailKey = detailKey
+                    detailFingerprints["$channel|$amountCents|$detailKey"] = now
+                }
+            }
+            return false
+        }
+        recent.addLast(Entry(channel, amountCents, now, notificationId, detailKey))
         if (detailKey.isNotEmpty()) {
             detailFingerprints["$channel|$amountCents|$detailKey"] = now
         }
@@ -228,24 +268,12 @@ class BillRepo private constructor(private val ctx: Context) {
         }
     }
 
-    private fun writeJson(f: File, text: String): Boolean {
-        val af = AtomicFile(f)
-        var out: java.io.FileOutputStream? = null
-        try {
-            out = af.startWrite()
-            out.write(text.toByteArray(Charsets.UTF_8))
-            out.fd.sync()
-            af.finishWrite(out)
-            out = null
-            if (!f.isFile || File(f.path + ".new").exists() || File(f.path + ".bak").exists()) {
-                throw IOException("Atomic write did not finish for ${f.name}")
-            }
-            return true
-        } catch (t: Throwable) {
-            out?.let { runCatching { af.failWrite(it) } }
-            AppLog.d(ctx, "bill", "写入 ${f.name} 失败", t)
-            return false
-        }
+    private fun writeJson(f: File, text: String): Boolean = try {
+        writeAtomicJson(f, text)
+        true
+    } catch (t: Throwable) {
+        AppLog.d(ctx, "bill", "写入 ${f.name} 失败", t)
+        false
     }
 
     // ---------- 诊断捕获日志（最近 30 条） ----------
@@ -335,16 +363,9 @@ class BillRepo private constructor(private val ctx: Context) {
         merchant: String,
         rawText: String,
         timestamp: Long = System.currentTimeMillis(),
-        sourceTag: String = "自动捕获",
-        allowDuplicate: Boolean = false
+        sourceTag: String = "自动捕获"
     ): PendingBill {
         val cur = loadPendingBills()
-        if (!allowDuplicate) {
-            val dup = cur.firstOrNull {
-                it.amountCents == amountCents && kotlin.math.abs(timestamp - it.timestamp) <= 5_000L
-            }
-            if (dup != null) return dup
-        }
         val item = PendingBill(
             id = "pb_" + UUID.randomUUID().toString().replace("-", "").take(12),
             channel = channel,
@@ -378,20 +399,22 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun removePendingBill(id: String) {
-        if (id.isEmpty()) return
+    fun removePendingBill(id: String): Boolean {
+        if (id.isEmpty()) return true
         val cur = loadPendingBills()
         val next = cur.filterNot { it.id == id }
-        if (next.size != cur.size && savePendingLocked(next)) {
-            BillCaptureDispatcher.onPendingResolved(ctx, id)
-        }
+        if (next.size == cur.size) return true
+        if (!savePendingLocked(next)) return false
+        BillCaptureDispatcher.onPendingResolved(ctx, id)
+        return true
     }
 
     @Synchronized
-    fun clearPendingBills() {
-        if (loadPendingBills().isNotEmpty() && savePendingLocked(emptyList())) {
-            BillCaptureDispatcher.onPendingResolved(ctx, null)
-        }
+    fun clearPendingBills(): Boolean {
+        if (loadPendingBills().isEmpty()) return true
+        if (!savePendingLocked(emptyList())) return false
+        BillCaptureDispatcher.onPendingResolved(ctx, null)
+        return true
     }
 
     // ---------- 多账本 ----------
@@ -800,11 +823,11 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun updateRecord(
+    internal fun updateRecord(
         updated: BillRecord,
         saveCustomAsPreset: Boolean = false,
         rememberMerchant: Boolean = true
-    ) {
+    ): BillSaveResult {
         val cleanCat = updated.categoryName.trim().ifEmpty { "其他" }
         val cleanRemark = updated.remark.trim()
         val cleanMerchant = MerchantCleaner.clean(updated.merchant)
@@ -813,21 +836,22 @@ class BillRepo private constructor(private val ctx: Context) {
             remark = cleanRemark,
             merchant = cleanMerchant
         )
+        val all = loadRecords()
+        if (all.none { it.id == fixed.id }) return BillSaveResult.ALREADY_RESOLVED
+        if (!saveRecordsLocked(all.map { if (it.id == fixed.id) fixed else it })) return BillSaveResult.WRITE_FAILED
         val isIncome = (fixed.type == BillRecord.TYPE_INCOME)
         if (saveCustomAsPreset) addCategory(cleanCat, isIncome = isIncome)
         if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
             rememberMerchant(cleanMerchant, cleanCat)
         }
-        val all = loadRecords()
-        if (all.none { it.id == fixed.id }) return
-        saveRecordsLocked(all.map { if (it.id == fixed.id) fixed else it })
+        return BillSaveResult.SAVED
     }
 
     @Synchronized
-    fun deleteRecord(id: String) {
+    fun deleteRecord(id: String): Boolean {
         val all = loadRecords()
         val next = all.filterNot { it.id == id }
-        if (next.size != all.size) saveRecordsLocked(next)
+        return next.size == all.size || saveRecordsLocked(next)
     }
 
     /** 取某大类下历史最高频的 5 个非空细化备注（用于浮窗一键填一字不差的原文，精准聚合） */

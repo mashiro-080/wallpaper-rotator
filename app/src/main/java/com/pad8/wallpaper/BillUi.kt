@@ -416,8 +416,7 @@ fun BillPage(
                                 merchant = parsed.merchant,
                                 rawText = parsed.rawSnippet,
                                 timestamp = System.currentTimeMillis(),
-                                sourceTag = parsed.sourceTag,
-                                allowDuplicate = true
+                                sourceTag = parsed.sourceTag
                             )
                             out.add(item)
                         }
@@ -724,6 +723,13 @@ fun BillPage(
             Spacer(Modifier.height(10.dp))
         }
 
+        val dismissPending: (PendingBill) -> Unit = { target ->
+            scope.launch {
+                val removed = withContext(Dispatchers.IO) { repo.removePendingBill(target.id) }
+                onShowMessage(if (removed) "已忽略该条待确认支出" else "待确认支出保存失败，请重试")
+            }
+        }
+
         // 主体区域：平板横屏双栏（左明细筛选 · 右版本1实时统计），手机切明细/统计
         if (wide) {
             Row(
@@ -749,12 +755,7 @@ fun BillPage(
                     onCategoryFilterChange = { categoryFilter = it },
                     onEdit = { editingBill = it },
                     onConfirmPending = { confirmingPending = it },
-                    onDismissPending = { target ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) { repo.removePendingBill(target.id) }
-                            onShowMessage("已忽略该条待确认支出")
-                        }
-                    },
+                    onDismissPending = dismissPending,
                     onClearAllPending = { showClearPendingConfirm = true }
                 )
                 BillStatsPane(
@@ -793,12 +794,7 @@ fun BillPage(
                 onCategoryFilterChange = { categoryFilter = it },
                 onEdit = { editingBill = it },
                 onConfirmPending = { confirmingPending = it },
-                onDismissPending = { target ->
-                    scope.launch {
-                        withContext(Dispatchers.IO) { repo.removePendingBill(target.id) }
-                        onShowMessage("已忽略该条待确认支出")
-                    }
-                },
+                onDismissPending = dismissPending,
                 onClearAllPending = { showClearPendingConfirm = true }
             )
         } else {
@@ -879,20 +875,28 @@ fun BillPage(
                 }
             },
             onSaveEdit = { updated, savePreset ->
-                editingBill = null
+                saving = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         repo.updateRecord(updated, saveCustomAsPreset = savePreset)
                     }
-                    onShowMessage("已更新账单，统计已同步")
+                    saving = false
+                    if (result != BillSaveResult.WRITE_FAILED) editingBill = null
+                    onShowMessage(when (result) {
+                        BillSaveResult.SAVED -> "已更新账单，统计已同步"
+                        BillSaveResult.ALREADY_RESOLVED -> "该账单已移除"
+                        BillSaveResult.WRITE_FAILED -> "账单保存失败，请重试"
+                    })
                 }
             },
             onDelete = editingBill?.let { target ->
                 {
-                    editingBill = null
+                    saving = true
                     scope.launch {
-                        withContext(Dispatchers.IO) { repo.deleteRecord(target.id) }
-                        onShowMessage("已删除该条账单")
+                        val removed = withContext(Dispatchers.IO) { repo.deleteRecord(target.id) }
+                        saving = false
+                        if (removed) editingBill = null
+                        onShowMessage(if (removed) "已删除该条账单" else "账单删除失败，请重试")
                     }
                 }
             }
@@ -908,8 +912,8 @@ fun BillPage(
                 TextButton(onClick = {
                     showClearPendingConfirm = false
                     scope.launch {
-                        withContext(Dispatchers.IO) { repo.clearPendingBills() }
-                        onShowMessage("已清空待确认支出")
+                        val cleared = withContext(Dispatchers.IO) { repo.clearPendingBills() }
+                        onShowMessage(if (cleared) "已清空待确认支出" else "清空待确认支出失败，请重试")
                     }
                 }) { Text("全部忽略", color = MaterialTheme.colorScheme.error) }
             },
@@ -1031,6 +1035,7 @@ fun BillPage(
             records = records,
             catColorMap = catColorMap,
             onDismiss = { showExportMemo = false },
+            onSaveFailure = onShowMessage,
             onGenerated = { note, openNow ->
                 showExportMemo = false
                 if (openNow) {
@@ -1052,18 +1057,6 @@ fun BillPage(
             categories = memoCats,
             defaultCategoryId = genNote.categoryId,
             onDismiss = { openedGeneratedMemo = null },
-            onSave = { updated ->
-                openedGeneratedMemo = null
-                scope.launch {
-                    withContext(Dispatchers.IO) { memoRepo.upsertMemo(updated) }
-                }
-            },
-            onDelete = {
-                openedGeneratedMemo = null
-                scope.launch {
-                    withContext(Dispatchers.IO) { memoRepo.deleteMemo(genNote.id) }
-                }
-            },
             onExportMessage = onShowMessage
         )
     }
@@ -2653,7 +2646,7 @@ private fun BillRecordEditorDialog(
         dismissButton = {
             Row {
                 if (onDelete != null) {
-                    TextButton(onClick = onDelete) {
+                    TextButton(onClick = onDelete, enabled = !saving) {
                         Text("删除", color = MaterialTheme.colorScheme.error)
                     }
                 }
@@ -3306,6 +3299,7 @@ private fun BillExportToMemoDialog(
     records: List<BillRecord>,
     catColorMap: Map<String, Color>,
     onDismiss: () -> Unit,
+    onSaveFailure: (String) -> Unit,
     onGenerated: (note: MemoNote, openNow: Boolean) -> Unit
 ) {
     val ctx = LocalContext.current
@@ -3639,7 +3633,7 @@ private fun BillExportToMemoDialog(
                                 }
                             }.trimEnd()
 
-                            memoRepo.upsertMemo(
+                            val note = memoRepo.upsertMemo(
                                 MemoNote(
                                     id = "",
                                     title = finalTitle,
@@ -3651,8 +3645,12 @@ private fun BillExportToMemoDialog(
                                     updatedAt = System.currentTimeMillis()
                                 )
                             )
+                            if (note == null && imgName != null) memoRepo.deleteImageFile(imgName)
+                            note
                         }
-                        onGenerated(savedNote, openNow)
+                        generating = false
+                        if (savedNote != null) onGenerated(savedNote, openNow)
+                        else onSaveFailure("备忘录写入失败，请重试")
                     }
                 }
             ) { Text(if (generating) "生成中..." else "一键生成") }

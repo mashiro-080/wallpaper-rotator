@@ -768,21 +768,6 @@ fun MemoPage(
                 showNewMemo = false
                 editingMemo = null
             },
-            onSave = { note ->
-                showNewMemo = false
-                editingMemo = null
-                scope.launch {
-                    withContext(Dispatchers.IO) { repo.upsertMemo(note) }
-                }
-            },
-            onDelete = editingMemo?.let { target ->
-                {
-                    editingMemo = null
-                    scope.launch {
-                        withContext(Dispatchers.IO) { repo.deleteMemo(target.id) }
-                    }
-                }
-            },
             onExportMessage = onShowMessage
         )
     }
@@ -1361,8 +1346,6 @@ internal fun MemoEditorDialog(
     categories: List<MemoCategory>,
     defaultCategoryId: String,
     onDismiss: () -> Unit,
-    onSave: (MemoNote) -> Unit,
-    onDelete: (() -> Unit)?,
     onExportMessage: (String) -> Unit = {}
 ) {
     val ctx = LocalContext.current.applicationContext
@@ -1379,6 +1362,7 @@ internal fun MemoEditorDialog(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var previewFile by remember { mutableStateOf<File?>(null) }
     var closed by remember { mutableStateOf(false) }
+    var importingImages by remember { mutableStateOf(false) }
     var exportingImg by remember { mutableStateOf(false) }
     var editorBannerMsg by remember { mutableStateOf<String?>(null) }
 
@@ -1399,10 +1383,31 @@ internal fun MemoEditorDialog(
         if (catId.isEmpty()) null else categories.firstOrNull { it.id == catId }?.name
     }
 
-    /** 返回或点保存时的统一落盘逻辑：有内容且有改动自动保存；空新建直接关闭；已清空旧笔记自动删除 */
-    fun saveAndClose() {
-        if (closed) return
+    fun finishEdit(cleanup: List<String> = emptyList(), persist: () -> Boolean) {
+        if (closed || importingImages) return
         closed = true
+        scope.launch {
+            val committed = withContext(Dispatchers.IO) {
+                val success = persist()
+                if (success) cleanup.forEach(repo::deleteImageFile)
+                success
+            }
+            if (committed) {
+                onDismiss()
+            } else {
+                closed = false
+                editorBannerMsg = "备忘录写入失败，请重试"
+            }
+        }
+    }
+
+    fun discardAndClose() = finishEdit(cleanup = addedInSession) {
+        initial?.let { repo.deleteMemo(it.id) } ?: true
+    }
+
+    /** 返回或点保存时统一处理改动，写入成功后再关闭。 */
+    fun saveAndClose() {
+        if (closed || importingImages) return
         val trimmedTitle = title.trim()
         val trimmedContent = content.trim()
         val trimmedExtra = extraContent.trim()
@@ -1419,40 +1424,19 @@ internal fun MemoEditorDialog(
         }
 
         when {
-            !hasContent && initial == null -> {
-                val toClean = addedInSession
-                if (toClean.isNotEmpty()) {
-                    scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
-                }
-                onDismiss()
-            }
-            !hasContent && initial != null -> {
-                val toClean = addedInSession
-                if (toClean.isNotEmpty()) {
-                    scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
-                }
-                onDelete?.invoke() ?: onDismiss()
-            }
-            !changed -> {
-                onDismiss()
-            }
+            !hasContent -> discardAndClose()
+            !changed -> onDismiss()
             else -> {
-                val removedOld = initial?.images?.filterNot { it in images }.orEmpty()
-                if (removedOld.isNotEmpty()) {
-                    scope.launch(Dispatchers.IO) { removedOld.forEach { repo.deleteImageFile(it) } }
-                }
-                onSave(
-                    MemoNote(
-                        id = initial?.id ?: "",
-                        title = trimmedTitle,
-                        content = trimmedContent,
-                        extraContent = trimmedExtra,
-                        pinned = pinned,
-                        categoryId = catId,
-                        images = images,
-                        updatedAt = System.currentTimeMillis()
-                    )
+                val note = MemoNote(
+                    id = initial?.id ?: "",
+                    title = trimmedTitle,
+                    content = trimmedContent,
+                    extraContent = trimmedExtra,
+                    pinned = pinned,
+                    categoryId = catId,
+                    images = images
                 )
+                finishEdit { repo.upsertMemo(note) != null }
             }
         }
     }
@@ -1460,11 +1444,13 @@ internal fun MemoEditorDialog(
     val imgPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(6)
     ) { uris ->
-        if (uris.isNotEmpty()) {
+        if (uris.isNotEmpty() && !closed && !importingImages) {
+            importingImages = true
             scope.launch {
                 val added = withContext(Dispatchers.IO) { uris.mapNotNull { repo.importImage(it) } }
                 images = images + added
                 addedInSession = addedInSession + added
+                importingImages = false
             }
         }
     }
@@ -1626,7 +1612,7 @@ internal fun MemoEditorDialog(
                                     }
                                 )
                             }
-                            if (onDelete != null) {
+                            if (initial != null) {
                                 DropdownMenuItem(
                                     text = { Text("删除备忘录", color = MaterialTheme.colorScheme.error) },
                                     onClick = {
@@ -2040,7 +2026,7 @@ internal fun MemoEditorDialog(
         }
     }
 
-    if (showDeleteConfirm && onDelete != null) {
+    if (showDeleteConfirm && initial != null) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("删除这条备忘录？") },
@@ -2048,12 +2034,7 @@ internal fun MemoEditorDialog(
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
-                    closed = true
-                    val toClean = addedInSession
-                    if (toClean.isNotEmpty()) {
-                        scope.launch(Dispatchers.IO) { toClean.forEach { repo.deleteImageFile(it) } }
-                    }
-                    onDelete()
+                    discardAndClose()
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {

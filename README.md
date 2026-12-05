@@ -6,7 +6,7 @@
 
 一个**纯本地、零广告、不联网**的 Android 个人效率工具箱（手机竖屏与小米平板 8 横屏双端自适应，纯 64 位 `arm64-v8a`），围绕统一淡紫 16-bit 像素看板娘与 Material 3 柔和主题，将日常高频的 **壁纸轮播、记事待办与图文备忘、自动记账与离线 OCR 识图、桌面小组件** 收纳进同一个轻量应用。
 
-当前版本 **v3.40**（`versionCode = 55`，包名 `com.pad8.wallpaper`）· 详细更新见 [CHANGELOG.md](CHANGELOG.md) · 内部架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+当前版本 **v3.45**（`versionCode = 60`，包名 `com.pad8.wallpaper`）· 详细更新见 [CHANGELOG.md](CHANGELOG.md) · 内部架构见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ---
 

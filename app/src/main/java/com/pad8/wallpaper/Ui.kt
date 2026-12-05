@@ -417,20 +417,24 @@ fun AppScreen() {
                             onBack = { showGroups = false },
                             onCreate = { name ->
                                 scope.launch {
-                                    withContext(Dispatchers.IO) { repo.createGroup(name) }
+                                    val created = withContext(Dispatchers.IO) { repo.createGroup(name) }
+                                    if (created == null) {
+                                        snackbar.showSnackbar("分组保存失败，请重试")
+                                        return@launch
+                                    }
                                     reload()
                                     AppLog.d(ctx, "group", "创建分组「$name」")
                                 }
                             },
                             onDelete = { g ->
                                 scope.launch {
-                                    withContext(Dispatchers.IO) { repo.deleteGroup(g.id) }
+                                    val deleted = withContext(Dispatchers.IO) { repo.deleteGroup(g.id) }
                                     reload()
-                                    if (selectedGroup == g.id) selectedGroup = null
-                                    if (prefs.scopeGroupId == g.id) {
-                                        prefs.scopeMode = "all"
-                                        prefs.scopeGroupId = null
+                                    if (!deleted) {
+                                        snackbar.showSnackbar("分组删除未完成，请重试")
+                                        return@launch
                                     }
+                                    if (selectedGroup == g.id) selectedGroup = null
                                     refresh()
                                     AppLog.d(ctx, "group", "删除分组「${g.name}」")
                                 }
@@ -662,8 +666,12 @@ fun AppScreen() {
             onPick = { gid ->
                 moveTarget = null
                 scope.launch {
-                    withContext(Dispatchers.IO) { repo.moveToGroup(target.id, gid) }
+                    val moved = withContext(Dispatchers.IO) { repo.moveToGroup(target.id, gid) }
                     reload()
+                    if (!moved) {
+                        snackbar.showSnackbar("壁纸分组更新失败，请重试")
+                        return@launch
+                    }
                     val name = groups.firstOrNull { it.id == gid }?.name ?: "未分组"
                     AppLog.d(ctx, "group", "把 ${target.fileName} 移到「$name」")
                     snackbar.showSnackbar("已移到「$name」")
@@ -730,9 +738,14 @@ fun AppScreen() {
                 TextButton(onClick = {
                     pendingDelete = null
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            if (prefs.currentFile == target.fileName) prefs.currentFile = null
-                            repo.remove(target)
+                        val removed = withContext(Dispatchers.IO) {
+                            val saved = repo.remove(target)
+                            if (saved && prefs.currentFile == target.fileName) prefs.currentFile = null
+                            saved
+                        }
+                        if (!removed) {
+                            snackbar.showSnackbar("壁纸删除失败，请重试")
+                            return@launch
                         }
                         reload()
                         refresh()

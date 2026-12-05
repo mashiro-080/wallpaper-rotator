@@ -37,34 +37,29 @@ class WallpaperRepo private constructor(private val ctx: Context) {
     fun fileOf(item: WallpaperItem): File = File(dir, item.fileName)
 
     /** 读 JSON：AtomicFile 会在上次写入中断时自动用备份恢复 */
-    private fun readJson(f: File): String? = try {
+    private fun readJson(f: File): String? {
         val af = AtomicFile(f)
-        if (!f.exists() && !File(f.path + ".bak").exists()) null
+        return if (!f.exists() && !File(f.path + ".bak").exists()) null
         else String(af.readFully(), Charsets.UTF_8)
-    } catch (t: Throwable) {
-        null
     }
 
     /** 写 JSON：先写备份再替换，进程中途被杀也不会把索引写成半截（半截 JSON 会让整个库「消失」） */
-    private fun writeJson(f: File, text: String) {
-        val af = AtomicFile(f)
-        var out: java.io.FileOutputStream? = null
-        try {
-            out = af.startWrite()
-            out.write(text.toByteArray(Charsets.UTF_8))
-            af.finishWrite(out)
-        } catch (t: Throwable) {
-            if (out != null) af.failWrite(out)
-            AppLog.d(ctx, "repo", "写入 ${f.name} 失败", t)
-        }
+    private fun writeJson(f: File, text: String): Boolean = try {
+        writeAtomicJson(f, text)
+        true
+    } catch (t: Throwable) {
+        AppLog.d(ctx, "repo", "写入 ${f.name} 失败", t)
+        false
     }
 
     // ---------- 壁纸 ----------
 
     @Synchronized
-    fun load(): List<WallpaperItem> {
-        val text = readJson(indexFile) ?: return emptyList()
-        return try {
+    fun load(): List<WallpaperItem> = readItems().orEmpty()
+
+    private fun readItems(): List<WallpaperItem>? = try {
+        val text = readJson(indexFile)
+        if (text == null) emptyList() else {
             val arr = JSONArray(text)
             val out = ArrayList<WallpaperItem>(arr.length())
             for (i in 0 until arr.length()) {
@@ -78,13 +73,13 @@ class WallpaperRepo private constructor(private val ctx: Context) {
                 if (fileOf(item).exists()) out.add(item)
             }
             out
-        } catch (t: Throwable) {
-            emptyList()
         }
+    } catch (t: Throwable) {
+        AppLog.d(ctx, "repo", "读取 ${indexFile.name} 失败", t)
+        null
     }
 
-    @Synchronized
-    fun save(items: List<WallpaperItem>) {
+    private fun save(items: List<WallpaperItem>): Boolean {
         val arr = JSONArray()
         items.forEach { item ->
             arr.put(
@@ -95,23 +90,24 @@ class WallpaperRepo private constructor(private val ctx: Context) {
                     .put("group", item.groupId)
             )
         }
-        writeJson(indexFile, arr.toString())
+        return writeJson(indexFile, arr.toString())
     }
 
     /** 把相册选中的图片复制进私有目录，并归入指定分组（空字符串 = 未分组） */
     @Synchronized
-    fun addFromUri(uri: Uri, groupId: String = ""): WallpaperItem? {
-        val item = copyIn(uri, groupId) ?: return null
-        save(load() + item)
-        return item
-    }
+    fun addFromUri(uri: Uri, groupId: String = ""): WallpaperItem? = importWallpapers(listOf(uri), groupId).firstOrNull()
 
     /** 批量导入：逐张复制，最后只写一次索引（原来每张都要读写一遍 JSON） */
     @Synchronized
-    fun addFromUris(uris: List<Uri>, groupId: String = ""): Int {
-        val added = uris.mapNotNull { copyIn(it, groupId) }
-        if (added.isNotEmpty()) save(load() + added)
-        return added.size
+    fun addFromUris(uris: List<Uri>, groupId: String = ""): Int = importWallpapers(uris, groupId).size
+
+    private fun importWallpapers(uris: List<Uri>, groupId: String): List<WallpaperItem> {
+        val existing = readItems() ?: return emptyList()
+        val destinationGroup = groupId.takeIf { it.isNotEmpty() && readGroups()?.any { group -> group.id == it } == true }.orEmpty()
+        val added = uris.mapNotNull { copyIn(it, destinationGroup) }
+        if (added.isEmpty() || save(existing + added)) return added
+        added.forEach { fileOf(it).delete() }
+        return emptyList()
     }
 
     private fun copyIn(uri: Uri, groupId: String): WallpaperItem? {
@@ -136,23 +132,32 @@ class WallpaperRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun remove(item: WallpaperItem) {
-        fileOf(item).delete()
-        save(load().filterNot { it.id == item.id })
+    fun remove(item: WallpaperItem): Boolean {
+        val existing = readItems() ?: return false
+        val target = existing.firstOrNull { it.id == item.id } ?: return true
+        val remaining = existing.filterNot { it.id == target.id }
+        if (!save(remaining)) return false
+        if (remaining.none { it.fileName == target.fileName }) fileOf(target).delete()
+        return true
     }
 
     @Synchronized
-    fun moveToGroup(itemId: String, groupId: String) {
-        val items = load().map { if (it.id == itemId) it.copy(groupId = groupId) else it }
-        save(items)
+    fun moveToGroup(itemId: String, groupId: String): Boolean {
+        val existing = readItems() ?: return false
+        val target = existing.firstOrNull { it.id == itemId } ?: return false
+        if (target.groupId == groupId) return true
+        if (groupId.isNotEmpty() && readGroups()?.any { it.id == groupId } != true) return false
+        return save(existing.map { if (it.id == itemId) it.copy(groupId = groupId) else it })
     }
 
     // ---------- 分组 ----------
 
     @Synchronized
-    fun loadGroups(): List<WallpaperGroup> {
-        val text = readJson(groupsFile) ?: return emptyList()
-        return try {
+    fun loadGroups(): List<WallpaperGroup> = readGroups().orEmpty()
+
+    private fun readGroups(): List<WallpaperGroup>? = try {
+        val text = readJson(groupsFile)
+        if (text == null) emptyList() else {
             val arr = JSONArray(text)
             val out = ArrayList<WallpaperGroup>(arr.length())
             for (i in 0 until arr.length()) {
@@ -166,46 +171,54 @@ class WallpaperRepo private constructor(private val ctx: Context) {
                 )
             }
             out
-        } catch (t: Throwable) {
-            emptyList()
         }
+    } catch (t: Throwable) {
+        AppLog.d(ctx, "repo", "读取 ${groupsFile.name} 失败", t)
+        null
     }
 
-    @Synchronized
-    fun saveGroups(groups: List<WallpaperGroup>) {
+    private fun saveGroups(groups: List<WallpaperGroup>): Boolean {
         val arr = JSONArray()
         groups.forEach { g ->
             arr.put(JSONObject().put("id", g.id).put("name", g.name).put("createdAt", g.createdAt))
         }
-        writeJson(groupsFile, arr.toString())
+        return writeJson(groupsFile, arr.toString())
     }
 
     @Synchronized
-    fun createGroup(name: String): WallpaperGroup {
+    fun createGroup(name: String): WallpaperGroup? {
+        val groups = readGroups() ?: return null
         val g = WallpaperGroup(
             id = UUID.randomUUID().toString().replace("-", "").take(10),
             name = name.trim(),
             createdAt = System.currentTimeMillis()
         )
-        saveGroups(loadGroups() + g)
-        return g
+        return g.takeIf { saveGroups(groups + it) }
     }
 
     @Synchronized
     fun renameGroup(id: String, newName: String) {
-        saveGroups(loadGroups().map { if (it.id == id) it.copy(name = newName.trim()) else it })
+        val groups = readGroups() ?: return
+        saveGroups(groups.map { if (it.id == id) it.copy(name = newName.trim()) else it })
     }
 
     /** 删组不删图：组里的壁纸变成未分组；若轮播范围正好指向该组则自动复位为全部壁纸 */
     @Synchronized
-    fun deleteGroup(id: String) {
-        saveGroups(loadGroups().filterNot { it.id == id })
-        save(load().map { if (it.groupId == id) it.copy(groupId = "") else it })
+    fun deleteGroup(id: String): Boolean {
+        val groups = readGroups() ?: return false
+        val items = readItems() ?: return false
+        val ungrouped = items.map { if (it.groupId == id) it.copy(groupId = "") else it }
+        if (ungrouped != items && !save(ungrouped)) return false
+        if (groups.any { it.id == id } && !saveGroups(groups.filterNot { it.id == id })) {
+            if (ungrouped != items) save(items)
+            return false
+        }
         val prefs = Prefs(ctx)
         if (prefs.scopeGroupId == id) {
             prefs.scopeMode = "all"
             prefs.scopeGroupId = null
         }
+        return true
     }
 
     companion object {

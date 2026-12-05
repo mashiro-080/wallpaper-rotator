@@ -460,17 +460,20 @@ class AlarmReceiver : BroadcastReceiver() {
         AppLog.d(ctx, "alarm", "闹钟触发，开始执行")
         val pending = goAsync()
         AppExecutors.bg.execute {
-            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            val lock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bizhi:switch")
+            var wakeLock: PowerManager.WakeLock? = null
             try {
-                lock?.acquire(15_000L)
+                runCatching {
+                    val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bizhi:switch")
+                    wakeLock?.acquire(15_000L)
+                }.onFailure { AppLog.d(ctx, "alarm", "获取唤醒锁失败", it) }
                 Switcher.run(ctx, "闹钟")
             } catch (t: Throwable) {
                 AppLog.d(ctx, "alarm", "闹钟执行异常", t)
                 // 失败也要把下一次排上，不然链条断掉
                 Scheduler.afterSwitch(ctx)
             } finally {
-                if (lock?.isHeld == true) runCatching { lock.release() }
+                runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
                 pending.finish()
             }
         }
@@ -486,10 +489,13 @@ class BootReceiver : BroadcastReceiver() {
         val pending = goAsync()
         AppExecutors.bg.execute {
             try {
-                runBlocking { Scheduler.ensure(ctx, forceRearm = true) }
+                runCatching { TodoReminder.rescheduleAll(ctx) }
+                    .onFailure { AppLog.d(ctx, "boot", "待办提醒重排失败", it) }
+                runCatching { runBlocking { Scheduler.ensure(ctx, forceRearm = true) } }
+                    .onFailure { AppLog.d(ctx, "boot", "壁纸轮换重排失败", it) }
                 WidgetCore.refreshAll(ctx)
-                TodoReminder.rescheduleAll(ctx)
                 runCatching { TodoWidgetCore.executor.submit { TodoWidgetCore.refreshAll(ctx) }.get() }
+                    .onFailure { AppLog.d(ctx, "boot", "待办小组件刷新失败", it) }
             } catch (t: Throwable) {
                 AppLog.d(ctx, "boot", "重排失败", t)
             } finally {
@@ -623,14 +629,16 @@ object Scheduler {
     /** 排到指定时刻：主精确闹钟 + 省电兜底（具备精确闹钟权限时兜底延后 15 分钟，避免闹钟成功后 60 秒二次唤醒 CPU） */
     private fun armAt(ctx: Context, at: Long) {
         val delay = (at - System.currentTimeMillis()).coerceAtLeast(0L)
-        val exact = armAlarm(ctx, delay, at)
-        val backupPadMs = if (exact) 15 * 60_000L else 60_000L
-        enqueueBackup(ctx, delay + backupPadMs)
-        lastArmedAt = at
+        val alarm = armAlarm(ctx, delay, at)
+        val backupPadMs = if (alarm == AlarmMode.EXACT) 15 * 60_000L else 60_000L
+        val backupQueued = enqueueBackup(ctx, delay + backupPadMs)
+        lastArmedAt = if (alarm != AlarmMode.FAILED || backupQueued) at else 0L
     }
 
-    private fun armAlarm(ctx: Context, delayMs: Long, at: Long): Boolean {
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+    private enum class AlarmMode { EXACT, INEXACT, FAILED }
+
+    private fun armAlarm(ctx: Context, delayMs: Long, at: Long): AlarmMode {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return AlarmMode.FAILED
         val pi = alarmIntent(ctx)
         val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
         try {
@@ -644,15 +652,16 @@ object Scheduler {
                 "排闹钟 ${AppLog.time(at)}（" + (if (exact) "精确" else "非精确·没给闹钟权限") +
                     "，${delayMs / 1000} 秒后）"
             )
-            return exact
+            return if (exact) AlarmMode.EXACT else AlarmMode.INEXACT
         } catch (t: Throwable) {
             AppLog.d(ctx, "alarm", "排闹钟失败，改用非精确", t)
             try {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                return AlarmMode.INEXACT
             } catch (t2: Throwable) {
                 AppLog.d(ctx, "alarm", "非精确闹钟也失败", t2)
             }
-            return false
+            return AlarmMode.FAILED
         }
     }
 
@@ -666,15 +675,17 @@ object Scheduler {
         )
     }
 
-    private fun enqueueBackup(ctx: Context, delayMs: Long) {
+    private fun enqueueBackup(ctx: Context, delayMs: Long): Boolean {
         val request = OneTimeWorkRequestBuilder<SwitchWorker>()
             .setInitialDelay(delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
             .addTag(TAG)
             .build()
         try {
             WorkManager.getInstance(ctx).enqueueUniqueWork(UNIQUE_BACKUP, ExistingWorkPolicy.REPLACE, request)
+            return true
         } catch (t: Throwable) {
             AppLog.d(ctx, "sched", "排兜底任务失败", t)
+            return false
         }
     }
 

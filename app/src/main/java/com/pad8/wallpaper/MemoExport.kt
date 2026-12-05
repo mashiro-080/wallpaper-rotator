@@ -18,8 +18,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -394,10 +396,13 @@ object MemoBackupManager {
     }
 
     fun importZip(ctx: Context, inStream: InputStream): Pair<Boolean, String> {
+        var staging: File? = null
         return try {
             val repo = MemoRepo.get(ctx)
+            val workDir = Files.createTempDirectory(ctx.cacheDir.toPath(), "memo-restore-").toFile()
+            staging = workDir
             var jsonText: String? = null
-            var restoredImgs = 0
+            val stagedImages = LinkedHashMap<String, File>()
 
             ZipInputStream(inStream).use { zis ->
                 var entry = zis.nextEntry
@@ -406,23 +411,17 @@ object MemoBackupManager {
                     if (!entry.isDirectory && !name.contains("..")) {
                         when {
                             name == "memo_backup.json" -> {
+                                if (jsonText != null) return false to "导入失败：备份包含重复的清单"
                                 val buf = ByteArrayOutputStream()
                                 zis.copyTo(buf)
                                 jsonText = buf.toString("UTF-8")
                             }
                             name.startsWith("images/") -> {
-                                val normalized = name.replace('\\', '/')
-                                val safeName = normalized.substringAfterLast('/')
-                                if (safeName.isNotBlank() && safeName != "." && safeName != ".." && !safeName.contains('/')) {
-                                    val baseDir = repo.imageFile("").canonicalPath + File.separator
-                                    val target = repo.imageFile(safeName)
-                                    if (target.canonicalPath.startsWith(baseDir)) {
-                                        target.parentFile?.mkdirs()
-                                        if (!target.exists()) {
-                                            target.outputStream().use { zis.copyTo(it) }
-                                            restoredImgs++
-                                        }
-                                    }
+                                val imageName = name.replace('\\', '/').substringAfterLast('/')
+                                if (isMemoImageName(imageName) && imageName !in stagedImages) {
+                                    val staged = File.createTempFile("image-", ".tmp", workDir)
+                                    staged.outputStream().use { zis.copyTo(it) }
+                                    if (staged.length() > 0L) stagedImages[imageName] = staged
                                 }
                             }
                         }
@@ -435,15 +434,15 @@ object MemoBackupManager {
             val raw = jsonText ?: return false to "备份包中未找到 memo_backup.json"
             val root = JSONObject(raw)
 
-            val catMap = repo.loadCategories().associateBy { it.id }.toMutableMap()
+            val incomingCats = ArrayList<MemoCategory>()
             val cArr = root.optJSONArray("categories")
             if (cArr != null) {
                 for (i in 0 until cArr.length()) {
                     val o = cArr.getJSONObject(i)
                     val id = o.getString("id")
                     val name = o.optString("name", "").trim()
-                    if (id !in catMap && name.isNotEmpty()) {
-                        catMap[id] = MemoCategory(id, name, o.optLong("createdAt", System.currentTimeMillis()))
+                    if (name.isNotEmpty()) {
+                        incomingCats.add(MemoCategory(id, name, o.optLong("createdAt", System.currentTimeMillis())))
                     }
                 }
             }
@@ -479,9 +478,7 @@ object MemoBackupManager {
                     if (iArr != null) {
                         for (j in 0 until iArr.length()) {
                             val fn = iArr.optString(j)
-                            if (fn.isNotEmpty() && !fn.contains('/') && !fn.contains('\\') && !fn.contains("..") && repo.imageFile(fn).exists()) {
-                                imgs.add(fn)
-                            }
+                            if (isMemoImageName(fn)) imgs.add(fn)
                         }
                     }
                     incomingMemos.add(
@@ -499,13 +496,20 @@ object MemoBackupManager {
                 }
             }
 
-            val (addedTodos, addedMemos) = repo.mergeImportedBackup(catMap.values.toList(), incomingTodos, incomingMemos)
-            TodoReminder.rescheduleAll(ctx)
-            TodoWidgetCore.scheduleFastRefresh(ctx)
+            val (addedTodos, addedMemos, restoredImgs) = try {
+                repo.mergeImportedBackup(incomingCats, incomingTodos, incomingMemos, stagedImages)
+            } finally {
+                TodoWidgetCore.scheduleFastRefresh(ctx)
+            }
             true to "导入成功：新增 $addedTodos 条待办、$addedMemos 条备忘、$restoredImgs 张附图"
+        } catch (e: IOException) {
+            AppLog.d(ctx, "memo_backup", "读取或写入记事 ZIP 失败", e)
+            false to "导入失败：读取或写入失败，请重试"
         } catch (t: Throwable) {
             AppLog.d(ctx, "memo_backup", "导入记事 ZIP 失败", t)
             false to "导入失败：备份文件格式不正确"
+        } finally {
+            staging?.deleteRecursively()
         }
     }
 }

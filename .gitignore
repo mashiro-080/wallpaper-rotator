@@ -6,6 +6,16 @@ dist/
 backup/
 build/
 app/build/
+*.apk
+*.aab
+
+# Local signing files and credentials
+*.keystore
+*.jks
+keystore.properties
+.env
+.env.*
+!.env.example
 
 # Gradle / IDE
 .gradle/
