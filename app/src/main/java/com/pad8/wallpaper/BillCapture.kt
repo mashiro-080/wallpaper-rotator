@@ -2357,17 +2357,6 @@ private fun BillQuickConfirmContent(
     val scope = rememberCoroutineScope()
     val timeoutAction = remember { prefs.timeoutAction }
 
-    fun saveForLaterAndClose(tag: String = "已暂存") {
-        scope.launch {
-            if (pendingId.isNotEmpty()) {
-                withContext(Dispatchers.IO) { repo.updatePendingTag(pendingId, tag) }
-            }
-            onDone()
-        }
-    }
-
-    BackHandler { saveForLaterAndClose("已暂存") }
-
     val cleanedMerchant = remember(rawMerchant) { MerchantCleaner.clean(rawMerchant) }
     val ledgers = remember { repo.loadLedgers() }
     val allCats = remember { repo.sortedCategories(isIncome = false, sortByFreq = prefs.sortByFrequency) }
@@ -2405,36 +2394,61 @@ private fun BillQuickConfirmContent(
     var paused by remember { mutableStateOf(totalSeconds <= 0) }
     var submitted by remember { mutableStateOf(false) }
 
+    fun saveForLaterAndClose(tag: String) {
+        if (submitted) return
+        submitted = true
+        paused = true
+        scope.launch {
+            val saved = pendingId.isEmpty() || withContext(Dispatchers.IO) { repo.updatePendingTag(pendingId, tag) }
+            if (saved) {
+                onDone()
+            } else {
+                submitted = false
+                Toast.makeText(ctx, "暂存写入失败，请重试或直接确认记账", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    BackHandler { saveForLaterAndClose("已暂存") }
+
     val topRemarks = remember(selectedCat) {
         repo.topRemarksForCategory(selectedCat, limit = 5)
     }
 
     fun confirmAndSave() {
         if (submitted) return
-        val cents = BillMoney.parseToCents(amountText) ?: initialAmountCents
+        val cents = BillMoney.parseToCents(amountText) ?: run {
+            paused = true
+            Toast.makeText(ctx, "请输入有效金额后再确认", Toast.LENGTH_SHORT).show()
+            return
+        }
         val finalCat = if (customMode) {
             customCatInput.trim().ifEmpty { selectedCat }
         } else {
             selectedCat
         }
+        val confirmedLedgers = selectedLedgers
+        val confirmedRemark = remark.trim()
+        val saveCategory = customMode && saveAsPreset && customCatInput.isNotBlank()
+        val rememberCategory = rememberMerchant
         submitted = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 val saveResult = repo.addRecordsToLedgers(
-                    ledgerIds = selectedLedgers,
+                    ledgerIds = confirmedLedgers,
                     type = BillRecord.TYPE_EXPENSE,
                     amountCents = cents,
                     categoryName = finalCat,
-                    remark = remark.trim(),
+                    remark = confirmedRemark,
                     merchant = cleanedMerchant,
                     channel = channel,
                     timestamp = originalTimestamp,
-                    saveCustomAsPreset = customMode && saveAsPreset && customCatInput.isNotBlank(),
-                    rememberMerchant = rememberMerchant,
+                    saveCustomAsPreset = saveCategory,
+                    rememberMerchant = rememberCategory,
                     pendingId = pendingId.takeIf { it.isNotEmpty() }
                 )
                 if (saveResult == BillSaveResult.SAVED && !prefs.resetLedgerAfterConfirm) {
-                    prefs.lastSelectedLedgerIds = selectedLedgers
+                    prefs.lastSelectedLedgerIds = confirmedLedgers
                 }
                 saveResult
             }
@@ -2467,7 +2481,6 @@ private fun BillQuickConfirmContent(
             if (timeoutAction == BillPrefs.TIMEOUT_AUTO_SAVE) {
                 confirmAndSave()
             } else {
-                submitted = true
                 saveForLaterAndClose("超时暂存")
             }
         }
@@ -2926,10 +2939,7 @@ private fun BillQuickConfirmContent(
                     }
                     OutlinedButton(
                         enabled = !submitted,
-                        onClick = {
-                            submitted = true
-                            saveForLaterAndClose("已暂存")
-                        },
+                        onClick = { saveForLaterAndClose("已暂存") },
                         modifier = Modifier.weight(0.42f)
                     ) {
                         Text("稍后记", maxLines = 1)

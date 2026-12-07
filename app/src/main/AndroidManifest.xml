@@ -32,6 +32,13 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".CountdownConfigActivity" android:exported="true"
+            android:excludeFromRecents="true" android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
         <!-- 小组件 A：整块壁纸 + 右下角「换一张」按钮 -->
         <receiver
             android:name=".SwitchWidgetProvider"
@@ -58,10 +65,54 @@
                 android:resource="@xml/widget_info_plain" />
         </receiver>
 
+        <receiver
+            android:name=".PortraitWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_label_portrait">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_portrait" />
+        </receiver>
+
         <!-- 点击小组件后执行切换 -->
         <receiver
             android:name=".WidgetActionReceiver"
             android:exported="false" />
+
+        <receiver android:name=".CalendarMonthWidget" android:exported="true"
+            android:label="@string/calendar_widget_month">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_month" />
+        </receiver>
+
+        <receiver android:name=".CalendarAgendaWidget" android:exported="true"
+            android:label="@string/calendar_widget_agenda">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_agenda" />
+        </receiver>
+
+        <receiver android:name=".CalendarCountdownProvider" android:exported="true"
+            android:label="@string/calendar_widget_countdown">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_countdown" />
+        </receiver>
+
+        <receiver android:name=".CalendarReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <!-- 桌面待办小组件：保留 2x2 / 4x2 / 2x4 三个比例 -->
         <receiver

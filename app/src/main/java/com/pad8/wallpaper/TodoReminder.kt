@@ -40,34 +40,42 @@ object TodoReminder {
             cancel(ctx, item.id)
             return
         }
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val pi = pendingIntent(ctx, item.id, item.dueAt) ?: return
-        val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
         try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pi = pendingIntent(ctx, item.id, item.dueAt) ?: return
+            val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
             if (exact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
+                try {
+                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
+                } catch (_: RuntimeException) {
+                    // 权限可能在查询与排程之间被收回。
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
+                }
             } else {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
             }
-            AppLog.d(ctx, "todo", "排待办提醒 ${AppLog.time(item.dueAt)}: ${item.title}")
-        } catch (t: Throwable) {
-            try {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
-            } catch (t2: Throwable) {
-                AppLog.d(ctx, "todo", "排待办提醒失败", t2)
-            }
+            dismissNotification(ctx, item.id)
+            AppLog.d(ctx, "todo", "排待办提醒 ${AppLog.time(item.dueAt)}")
+        } catch (e: Exception) {
+            AppLog.d(ctx, "todo", "排待办提醒失败", e)
         }
+    }
+
+    private fun dismissNotification(ctx: Context, id: String) {
+        ctx.getSystemService(NotificationManager::class.java)?.cancel(id, REQUEST_CODE)
     }
 
     fun cancel(ctx: Context, id: String) {
         try {
-            val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val pi = pendingIntent(ctx, id) ?: return
-            am.cancel(pi)
-            pi.cancel()
-        } catch (t: Throwable) {
-            // 忽略
+            val pi = pendingIntent(ctx, id)
+            if (pi != null) {
+                ctx.getSystemService(AlarmManager::class.java)?.cancel(pi)
+                pi.cancel()
+            }
+        } catch (e: Exception) {
+            AppLog.d(ctx, "todo", "撤销待办闹钟失败", e)
         }
+        runCatching { dismissNotification(ctx, id) }
     }
 
     /** 开机或应用更新后，把未完成且未过期的提醒重新排上 */
@@ -129,12 +137,15 @@ class TodoReminderReceiver : BroadcastReceiver() {
         val pending = goAsync()
         AppExecutors.bg.execute {
             try {
-                val item = MemoRepo.get(ctx).loadTodos().firstOrNull { it.id == id }
-                // 升级前已排定的闹钟没有时间戳，仍以当前待办的到期时间检查。
-                if (item != null && !item.done && item.dueAt in 1L..System.currentTimeMillis() &&
-                    (scheduledDueAt == 0L || scheduledDueAt == item.dueAt)
-                ) {
-                    TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { "有待办事项到期" })
+                val repo = MemoRepo.get(ctx)
+                synchronized(repo) {
+                    val item = repo.loadTodos().firstOrNull { it.id == id }
+                    // 升级前已排定的闹钟没有时间戳，仍以当前待办的到期时间检查。
+                    if (item != null && !item.done && item.dueAt in 1L..System.currentTimeMillis() &&
+                        (scheduledDueAt == 0L || scheduledDueAt == item.dueAt)
+                    ) {
+                        TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { "有待办事项到期" })
+                    }
                 }
             } catch (t: Throwable) {
                 AppLog.d(ctx, "todo", "处理提醒广播异常", t)

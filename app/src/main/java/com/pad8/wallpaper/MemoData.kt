@@ -163,6 +163,7 @@ class MemoRepo private constructor(private val ctx: Context) {
         if (!writeJson(todosFile, arr.toString())) return false
         todosCache = sorted
         _revision.value += 1L
+        CalendarWidgets.refreshSoon(ctx)
         return true
     }
 
@@ -173,7 +174,7 @@ class MemoRepo private constructor(private val ctx: Context) {
         pinned: Boolean = false,
         categoryId: String = "",
         dueAt: Long = 0L
-    ): TodoItem {
+    ): TodoItem? {
         val item = TodoItem(
             id = UUID.randomUUID().toString().replace("-", "").take(12),
             title = title.trim(),
@@ -185,17 +186,20 @@ class MemoRepo private constructor(private val ctx: Context) {
             createdAt = System.currentTimeMillis(),
             doneAt = 0L
         )
-        if (saveTodos(loadTodos() + item) && item.dueAt > 0L) TodoReminder.schedule(ctx, item)
+        if (!saveTodos(loadTodos() + item)) return null
+        if (item.dueAt > 0L) TodoReminder.schedule(ctx, item)
         return item
     }
 
     @Synchronized
-    fun updateTodo(updated: TodoItem) {
+    fun updateTodo(updated: TodoItem): Boolean {
         val all = loadTodos()
-        val current = all.firstOrNull { it.id == updated.id } ?: return
+        val current = all.firstOrNull { it.id == updated.id } ?: return false
         // 编辑弹窗打开期间，桌面小组件仍可能修改勾选状态。
         val next = updated.copy(done = current.done, doneAt = current.doneAt)
-        if (saveTodos(all.map { if (it.id == next.id) next else it })) TodoReminder.schedule(ctx, next)
+        if (!saveTodos(all.map { if (it.id == next.id) next else it })) return false
+        TodoReminder.schedule(ctx, next)
+        return true
     }
 
     @Synchronized
@@ -216,12 +220,12 @@ class MemoRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun deleteTodo(id: String) {
+    fun deleteTodo(id: String): Boolean {
         val all = loadTodos()
         val next = all.filterNot { it.id == id }
-        if (next.size != all.size && saveTodos(next)) {
-            TodoReminder.cancel(ctx, id)
-        }
+        if (next.size != all.size && !saveTodos(next)) return false
+        TodoReminder.cancel(ctx, id)
+        return true
     }
 
     @Synchronized
@@ -360,10 +364,10 @@ class MemoRepo private constructor(private val ctx: Context) {
         imgDir.mkdirs()
         val target = File(imgDir, name)
         return try {
-            target.outputStream().use { out ->
+            val encoded = target.outputStream().use { out ->
                 bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
             }
-            if (target.length() <= 0L) {
+            if (!encoded || target.length() <= 0L) {
                 target.delete()
                 null
             } else name

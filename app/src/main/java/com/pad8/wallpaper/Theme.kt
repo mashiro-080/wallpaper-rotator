@@ -169,6 +169,7 @@ object ThemeHolder {
         val p = Prefs(ctx)
         p.themeAccent = key
         if (remember && appearance == "auto") p.autoAccent = key
+        CalendarWidgets.refreshSoon(ctx)
     }
 
     /**

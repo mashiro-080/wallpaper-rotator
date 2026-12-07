@@ -77,6 +77,13 @@ import java.util.concurrent.ConcurrentHashMap
  * - 方框图标改为 XML 矢量/形状资源（0 字节 Binder 开销）。
  * - 所有点击与数据刷新在单线程 executor 上严格串行，连点不竞态。
  */
+internal fun todoWidgetFrostedFill(lightText: Boolean, alpha: Int): Int =
+    if (lightText) Color.argb(alpha.coerceAtLeast(36), 28, 24, 44)
+    else Color.argb(alpha.coerceAtLeast(45), 248, 246, 253)
+
+internal fun todoWidgetFrostedBorder(lightText: Boolean): Int =
+    if (lightText) Color.argb(95, 255, 255, 255) else Color.argb(75, 100, 90, 130)
+
 object TodoWidgetCore {
 
     const val ACTION_TOGGLE = "com.pad8.wallpaper.TODO_WIDGET_TOGGLE"
@@ -475,9 +482,7 @@ object TodoWidgetCore {
                     canvas.drawColor(scrim)
                 }
                 else -> {
-                    val fill = if (lightText) Color.argb(alpha.coerceAtLeast(36), 28, 24, 44)
-                    else Color.argb(alpha.coerceAtLeast(45), 248, 246, 253)
-                    canvas.drawColor(fill)
+                    canvas.drawColor(todoWidgetFrostedFill(lightText, alpha))
                 }
             }
             canvas.restore()
@@ -488,7 +493,7 @@ object TodoWidgetCore {
                 color = if (wPrefs.bgMode == "transparent") {
                     if (lightText) Color.argb(40, 255, 255, 255) else Color.argb(35, 30, 27, 46)
                 } else {
-                    if (lightText) Color.argb(95, 255, 255, 255) else Color.argb(75, 100, 90, 130)
+                    todoWidgetFrostedBorder(lightText)
                 }
             }
             val half = strokePx / 2f
@@ -812,14 +817,19 @@ class QuickAddTodoActivity : ComponentActivity() {
                     if (text.isEmpty() || saving) return
                     saving = true
                     scope.launch {
-                        withContext(Dispatchers.IO) {
+                        val saved = withContext(Dispatchers.IO) {
                             val repo = MemoRepo.get(applicationContext)
                             val rawCatId = TodoWidgetPrefs(applicationContext).categoryId
                             val validCatId = if (rawCatId.isNotEmpty() && repo.loadCategories().any { it.id == rawCatId }) rawCatId else ""
-                            repo.addTodo(title = text, categoryId = validCatId)
-                            TodoWidgetCore.scheduleFastRefresh(applicationContext)
+                            repo.addTodo(title = text, categoryId = validCatId) != null
                         }
-                        closeQuietly()
+                        if (saved) {
+                            TodoWidgetCore.scheduleFastRefresh(applicationContext)
+                            closeQuietly()
+                        } else {
+                            saving = false
+                            android.widget.Toast.makeText(applicationContext, "待办保存失败，请重试", android.widget.Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
 

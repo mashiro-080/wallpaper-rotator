@@ -2,6 +2,7 @@ package com.pad8.wallpaper
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -27,6 +28,11 @@ class VioletApp : Application() {
     override fun onCreate() {
         super.onCreate()
         runCatching { BillScreenshotObserver.ensureRegistered(this) }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        CalendarWidgets.refreshSoon(this)
     }
 
     override fun onTrimMemory(level: Int) {

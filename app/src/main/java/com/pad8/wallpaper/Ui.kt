@@ -127,7 +127,7 @@ private val DAILY_INTERVALS = listOf(360, 720, 1440, 2880, 4320, 10080)
 
 // ------------------------------------------------------------------ 入口
 @Composable
-fun AppScreen() {
+internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpenHandled: () -> Unit = {}) {
     val ctx = LocalContext.current.applicationContext
     val repo = remember { WallpaperRepo.get(ctx) }
     val prefs = remember { Prefs(ctx) }
@@ -138,8 +138,8 @@ fun AppScreen() {
     val wide = widthDp >= 900
     val phone = widthDp < 600          // 手机：底部导航 + 2 列 + 紧凑布局
 
-    var showHub by remember { mutableStateOf(prefs.launchMode == "hub") }
-    var page by remember {
+    var showHub by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(prefs.launchMode == "hub") }
+    var page by androidx.compose.runtime.saveable.rememberSaveable {
         mutableStateOf(
             when (prefs.launchMode) {
                 "last" -> prefs.lastVisitedPage
@@ -153,6 +153,14 @@ fun AppScreen() {
     var launchFixedPage by remember { mutableStateOf(prefs.launchFixedPage) }
     val memoActions = remember { MemoPageActions() }
     val billActions = remember { BillPageActions() }
+
+    LaunchedEffect(calendarOpen) {
+        if (calendarOpen != null) {
+            showHub = false
+            page = 4
+            prefs.lastVisitedPage = 4
+        }
+    }
 
     BackHandler(enabled = !showHub) {
         if (page == 0 && showGroups) {
@@ -314,7 +322,8 @@ fun AppScreen() {
         bottomBar = {
             if (!wide) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                    NavItems.forEachIndexed { i, item ->
+                    NavItems.forEach { item ->
+                        val i = item.pageIndex
                         NavigationBarItem(
                             selected = page == i,
                             onClick = {
@@ -382,7 +391,8 @@ fun AppScreen() {
             if (wide) {
                 NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                     Spacer(Modifier.height(12.dp))
-                    NavItems.forEachIndexed { i, item ->
+                    NavItems.forEach { item ->
+                        val i = item.pageIndex
                         NavigationRailItem(
                             selected = page == i,
                             onClick = {
@@ -486,6 +496,19 @@ fun AppScreen() {
                         phone = phone,
                         actions = billActions,
                         onReturnHub = { showHub = true },
+                        onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
+                    )
+                    4 -> CalendarPage(
+                        wide = wide,
+                        openRequest = calendarOpen,
+                        onOpenHandled = onCalendarOpenHandled,
+                        onReturnHub = { showHub = true },
+                        onOpenTodo = { id ->
+                            memoActions.openTodoId = id
+                            memoActions.activeSubTab = 0
+                            page = 1
+                            prefs.lastVisitedPage = 1
+                        },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
                     else -> SettingsPage(
@@ -760,13 +783,24 @@ fun AppScreen() {
     }
 }
 
-private data class NavItem(val label: String, val icon: ImageVector)
+private data class NavItem(val pageIndex: Int, val label: String, val icon: ImageVector)
+
+private val CalendarNavIcon = ImageVector.Builder("Calendar", 24.dp, 24.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black), pathFillType = androidx.compose.ui.graphics.PathFillType.EvenOdd) {
+        moveTo(7f, 2f); horizontalLineTo(9f); verticalLineTo(5f); horizontalLineTo(15f); verticalLineTo(2f)
+        horizontalLineTo(17f); verticalLineTo(5f); horizontalLineTo(21f); verticalLineTo(22f)
+        horizontalLineTo(3f); verticalLineTo(5f); horizontalLineTo(7f); close()
+        moveTo(5f, 10f); horizontalLineTo(19f); verticalLineTo(20f); horizontalLineTo(5f); close()
+        moveTo(11f, 13f); horizontalLineTo(14f); verticalLineTo(16f); horizontalLineTo(11f); close()
+    }
+}.build()
 
 private val NavItems = listOf(
-    NavItem("壁纸", Icons.Filled.Home),
-    NavItem("记事", MemoNavIcon),
-    NavItem("记账", BillNavIcon),
-    NavItem("设置", Icons.Filled.Settings)
+    NavItem(0, "壁纸", Icons.Filled.Home),
+    NavItem(1, "记事", MemoNavIcon),
+    NavItem(2, "记账", BillNavIcon),
+    NavItem(4, "日历", CalendarNavIcon),
+    NavItem(3, "设置", Icons.Filled.Settings)
 )
 
 private val GroupBackIcon: ImageVector by lazy {
@@ -876,7 +910,8 @@ private fun LaunchHubScreen(
             HubEntrySpec(0, "壁纸", "轮播与分组", R.drawable.mascot_wallpaper, Color(0xFFF1ECFD)),
             HubEntrySpec(1, "记事", "待办与备忘", R.drawable.mascot_memo, Color(0xFFEBF0FD)),
             HubEntrySpec(2, "记账", "支出与统计", R.drawable.mascot_bill, Color(0xFFFBEEF5)),
-            HubEntrySpec(3, "设置", "主题与偏好", R.drawable.mascot_settings, Color(0xFFF0EFF8))
+            HubEntrySpec(3, "设置", "主题与偏好", R.drawable.mascot_settings, Color(0xFFF0EFF8)),
+            HubEntrySpec(4, "日历", "行程与日期", R.drawable.mascot_calendar, Color(0xFFEDE2FC))
         )
     }
 
@@ -943,7 +978,7 @@ private fun LaunchHubScreen(
 
             Spacer(Modifier.height(if (wide) 28.dp else 24.dp))
 
-            // 4 张纯净模块大卡（平板横屏 1×4 居中画廊，手机 2×2 舒展方卡）
+            // 平板横屏一排展示，手机两列展示，末行保留相同的卡片宽度。
             if (wide) {
                 Row(
                     modifier = Modifier
@@ -982,6 +1017,7 @@ private fun LaunchHubScreen(
                                     onClick = { onSelectModule(e.pageIndex) }
                                 )
                             }
+                            if (row.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
@@ -1007,7 +1043,11 @@ private fun LaunchHubCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val cardColor = if (dark) MaterialTheme.colorScheme.surfaceContainer else entry.lightTint
+    val cardColor = when {
+        entry.pageIndex == 4 -> MaterialTheme.colorScheme.primaryContainer
+        dark -> MaterialTheme.colorScheme.surfaceContainer
+        else -> entry.lightTint
+    }
     val borderColor = if (dark) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.85f)
     Surface(
         color = cardColor,
@@ -1729,7 +1769,7 @@ private fun SettingsPage(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(0 to "壁纸", 1 to "记事", 2 to "记账", 3 to "设置").forEach { (idx, lb) ->
+                    NavItems.forEach { (idx, lb) ->
                         FilterChip(
                             selected = launchFixedPage == idx,
                             onClick = { onLaunchFixedPage(idx) },

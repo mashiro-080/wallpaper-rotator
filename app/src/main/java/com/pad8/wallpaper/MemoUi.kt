@@ -352,6 +352,7 @@ private fun rememberMemoThumb(file: File, maxPx: Int = 420): ImageBitmap? {
 /** 记事页状态控制器：供 AppScreen 的 FAB 联动当前子页（待办 / 备忘录） */
 class MemoPageActions {
     var onFabClick: () -> Unit = {}
+    var openTodoId by mutableStateOf<String?>(null)
     var activeSubTab by mutableStateOf(0) // 0=待办, 1=备忘录
 }
 
@@ -415,6 +416,15 @@ fun MemoPage(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(actions.openTodoId) {
+        val id = actions.openTodoId ?: return@LaunchedEffect
+        actions.activeSubTab = 0
+        selectedCategory = ""
+        val item = withContext(Dispatchers.IO) { repo.loadTodos().firstOrNull { it.id == id } }
+        if (item == null) onShowMessage("该待办已删除") else editingTodo = item
+        actions.openTodoId = null
     }
 
     // 绑定外部 FAB 点击
@@ -712,23 +722,24 @@ fun MemoPage(
     // ---------- 弹窗 ----------
 
     if (showNewTodo || editingTodo != null) {
+        var saving by remember { mutableStateOf(false) }
         TodoEditorDialog(
             initial = editingTodo,
             categories = categories,
             defaultCategoryId = selectedCategory,
             onDismiss = {
+                if (saving) return@TodoEditorDialog
                 showNewTodo = false
                 editingTodo = null
             },
             onSave = { title, priority, pinned, catId, dueAt ->
-                if (dueAt > 0L) maybeRequestNotifPerm()
+                if (saving) return@TodoEditorDialog
+                saving = true
                 val old = editingTodo
-                showNewTodo = false
-                editingTodo = null
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val saved = withContext(Dispatchers.IO) {
                         if (old == null) {
-                            repo.addTodo(title, priority, pinned, catId, dueAt)
+                            repo.addTodo(title, priority, pinned, catId, dueAt) != null
                         } else {
                             val u = old.copy(
                                 title = title.trim(),
@@ -739,17 +750,31 @@ fun MemoPage(
                             )
                             repo.updateTodo(u)
                         }
+                    }
+                    saving = false
+                    if (saved) {
+                        showNewTodo = false
+                        editingTodo = null
                         TodoWidgetCore.scheduleFastRefresh(ctx)
+                        if (dueAt > 0L) maybeRequestNotifPerm()
+                    } else {
+                        onShowMessage("待办保存失败，请重试")
                     }
                 }
             },
-            onDelete = editingTodo?.let { target ->
+            onDelete = editingTodo?.takeUnless { saving }?.let { target ->
                 {
-                    editingTodo = null
-                    scope.launch {
-                        withContext(Dispatchers.IO) {
-                            repo.deleteTodo(target.id)
-                            TodoWidgetCore.scheduleFastRefresh(ctx)
+                    if (!saving) {
+                        saving = true
+                        scope.launch {
+                            val deleted = withContext(Dispatchers.IO) { repo.deleteTodo(target.id) }
+                            saving = false
+                            if (deleted) {
+                                editingTodo = null
+                                TodoWidgetCore.scheduleFastRefresh(ctx)
+                            } else {
+                                onShowMessage("待办删除失败，请重试")
+                            }
                         }
                     }
                 }

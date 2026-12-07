@@ -214,6 +214,7 @@ class WallpaperRepo private constructor(private val ctx: Context) {
             return false
         }
         val prefs = Prefs(ctx)
+        prefs.clearGroupRandomRound(id)
         if (prefs.scopeGroupId == id) {
             prefs.scopeMode = "all"
             prefs.scopeGroupId = null
@@ -235,6 +236,22 @@ class WallpaperRepo private constructor(private val ctx: Context) {
 class Prefs(ctx: Context) {
 
     private val sp = ctx.applicationContext.getSharedPreferences("bizhi_prefs", Context.MODE_PRIVATE)
+
+    private fun randomRoundKey(groupId: String?) =
+        if (groupId == null) "randomRound:all" else "randomRound:group:$groupId"
+
+    internal fun randomRound(groupId: String?): Set<String> =
+        sp.getStringSet(randomRoundKey(groupId), emptySet()).orEmpty()
+
+    internal fun finishRandomPick(groupId: String?, attempted: Set<String>, appliedFile: String?) {
+        val edit = sp.edit().putStringSet(randomRoundKey(groupId), attempted)
+        if (appliedFile != null) edit.putString("current", appliedFile)
+        edit.apply()
+    }
+
+    internal fun clearGroupRandomRound(groupId: String) {
+        sp.edit().remove(randomRoundKey(groupId)).apply()
+    }
 
     var mode: String
         get() = sp.getString("mode", "seq") ?: "seq"
@@ -288,6 +305,10 @@ class Prefs(ctx: Context) {
         set(v) {
             sp.edit().putString("current", v).apply()
         }
+
+    internal var sequentialUnreadableFile: String?
+        get() = sp.getString("sequentialUnreadableFile", null)
+        set(value) { sp.edit().putString("sequentialUnreadableFile", value).apply() }
 
     var nextAt: Long
         get() = sp.getLong("nextAt", 0L)
@@ -375,17 +396,17 @@ class Prefs(ctx: Context) {
             sp.edit().putString("launchMode", v).apply()
         }
 
-    /** 启动方式为 fixed 时的目标模块（0=壁纸, 1=记事, 2=记账, 3=设置） */
+    /** 启动方式为 fixed 时的目标模块（0=壁纸, 1=记事, 2=记账, 3=设置, 4=日历） */
     var launchFixedPage: Int
-        get() = sp.getInt("launchFixedPage", 0).coerceIn(0, 3)
+        get() = sp.getInt("launchFixedPage", 0).coerceIn(0, 4)
         set(v) {
-            sp.edit().putInt("launchFixedPage", v.coerceIn(0, 3)).apply()
+            sp.edit().putInt("launchFixedPage", v.coerceIn(0, 4)).apply()
         }
 
     /** 最近一次停留的模块（供 launchMode=last 使用） */
     var lastVisitedPage: Int
-        get() = sp.getInt("lastVisitedPage", 0).coerceIn(0, 3)
+        get() = sp.getInt("lastVisitedPage", 0).coerceIn(0, 4)
         set(v) {
-            sp.edit().putInt("lastVisitedPage", v.coerceIn(0, 3)).apply()
+            sp.edit().putInt("lastVisitedPage", v.coerceIn(0, 4)).apply()
         }
 }

@@ -3,15 +3,23 @@
     <string name="app_name">Violet Toolbox</string>
     <string name="widget_label">Violet Toolbox · 壁纸</string>
     <string name="widget_label_plain">Violet Toolbox · 壁纸纯净</string>
+    <string name="widget_label_portrait">Violet Toolbox · 壁纸竖版 1×2</string>
     <string name="widget_label_todo_2x2">Violet Toolbox · 待办 2×2</string>
     <string name="widget_label_todo_4x2">Violet Toolbox · 待办 4×2</string>
     <string name="widget_label_todo_2x4">Violet Toolbox · 待办 2×4</string>
     <string name="widget_desc">整块显示当前壁纸，右下角按钮点一下换一张</string>
     <string name="widget_desc_plain">整块显示当前壁纸，没有按钮，点一下就换一张</string>
+    <string name="widget_desc_portrait">手机竖版，整块显示当前壁纸，点一下切换壁纸</string>
+    <string name="widget_action_switch">切换壁纸</string>
     <string name="widget_desc_todo_2x2">紧凑方卡待办，点左边方框直接打勾划线并沉底</string>
     <string name="widget_desc_todo_4x2">横条宽卡待办，适合放桌面顶部或底部，不遮挡壁纸主体</string>
     <string name="widget_desc_todo_2x4">竖长侧栏待办，适合贴在平板/手机桌面左右两侧</string>
     <string name="bill_notif_label">Violet Toolbox · 自动记账监听</string>
     <string name="bill_a11y_label">Violet Toolbox · 支付与转账识别</string>
     <string name="bill_a11y_desc">用于自动识别微信/支付宝支付成功页与好友转账完成页的金额与对象（微信转账不发通知，开启此项即可记账），100% 本地存储不联网。</string>
+    <string name="calendar_widget_month">Violet Toolbox · 月历 4×4</string>
+    <string name="calendar_widget_agenda">Violet Toolbox · 近日行程 4×2</string>
+    <string name="calendar_widget_countdown">Violet Toolbox · 倒计时 2×2</string>
+    <string name="calendar_widget_add">添加日历事项</string>
+    <string name="calendar_widget_plus">+</string>
 </resources>

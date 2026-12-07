@@ -18,7 +18,8 @@ object AppLog {
     private const val KEEP_LINES = 400
 
     private val lock = Any()
-    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.CHINA)
+    private val fmt = ThreadLocal.withInitial { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.CHINA) }
+    @Volatile private var generation = 0L
     private val writer = Executors.newSingleThreadExecutor { r ->
         Thread(r, "vt-log-io").apply {
             isDaemon = true
@@ -35,10 +36,12 @@ object AppLog {
     }
 
     private fun enqueue(app: Context, tag: String, msg: String, extra: String?) {
-        val ts = synchronized(lock) { fmt.format(Date()) }
+        val entryGeneration = generation
+        val ts = fmt.get()!!.format(Date())
         runCatching {
             writer.execute {
                 synchronized(lock) {
+                    if (entryGeneration != generation) return@synchronized
                     try {
                         val f = File(app.filesDir, FILE_NAME)
                         if (f.exists() && f.length() > MAX_BYTES) {
@@ -71,14 +74,13 @@ object AppLog {
         synchronized(lock) {
             try {
                 File(app.filesDir, FILE_NAME).writeText("")
+                generation++
             } catch (t: Throwable) {
                 // 忽略
             }
         }
     }
 
-    fun time(ms: Long): String = synchronized(lock) {
-        if (ms <= 0L) "未设置" else fmt.format(Date(ms))
-    }
+    fun time(ms: Long): String = if (ms <= 0L) "未设置" else fmt.get()!!.format(Date(ms))
 }
 

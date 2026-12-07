@@ -94,7 +94,7 @@ object MemoLongImageExporter {
                     }
                     values.clear()
                     values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
+                    if (resolver.update(uri, values, null, null) == 0) throw IOException("相册未发布长图")
                 } catch (t: Throwable) {
                     // 清理残留的 IS_PENDING=1 空条目，避免系统相册出现 0 字节幽灵占位图
                     runCatching { resolver.delete(uri, null, null) }
@@ -102,9 +102,18 @@ object MemoLongImageExporter {
                 }
                 true to "高清长图已保存到相册（Pictures/VioletToolbox）"
             } else {
-                val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "VioletToolbox").apply { mkdirs() }
-                val outFile = File(dir, fileName)
-                outFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                val pictures = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                    ?: throw IOException("图片目录不可用")
+                val dir = File(pictures, "VioletToolbox").apply { mkdirs() }
+                val outFile = File.createTempFile(fileName.removeSuffix(".png") + "_", ".png", dir)
+                try {
+                    outFile.outputStream().use {
+                        if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, it)) throw IOException("PNG 编码写入失败")
+                    }
+                } catch (t: Throwable) {
+                    outFile.delete()
+                    throw t
+                }
                 true to "高清长图已保存到 ${outFile.name}"
             }
         } catch (t: Throwable) {
@@ -319,9 +328,9 @@ object MemoBackupManager {
     fun exportZip(ctx: Context, outStream: OutputStream): Pair<Boolean, String> {
         return try {
             val repo = MemoRepo.get(ctx)
-            val todos = repo.loadTodos()
-            val memos = repo.loadMemos()
-            val cats = repo.loadCategories()
+            val (todos, memos, cats) = synchronized(repo) {
+                Triple(repo.loadTodos(), repo.loadMemos(), repo.loadCategories())
+            }
 
             val root = JSONObject()
             root.put("version", 1)
@@ -380,7 +389,7 @@ object MemoBackupManager {
 
                 imgNames.forEach { fn ->
                     val f = repo.imageFile(fn)
-                    if (f.exists() && f.isFile) {
+                    if (f.isFile && f.length() > 0L) {
                         zos.putNextEntry(ZipEntry("images/${f.name}"))
                         f.inputStream().use { it.copyTo(zos) }
                         zos.closeEntry()
@@ -388,7 +397,9 @@ object MemoBackupManager {
                     }
                 }
             }
-            true to "记事备份成功：${todos.size} 条待办、${memos.size} 条备忘、$packedImages 张附图"
+            val missing = imgNames.size - packedImages
+            val warning = if (missing > 0) "（有 $missing 张附图缺失）" else ""
+            true to "记事备份成功：${todos.size} 条待办、${memos.size} 条备忘、$packedImages 张附图$warning"
         } catch (t: Throwable) {
             AppLog.d(ctx, "memo_backup", "导出记事 ZIP 失败", t)
             false to "导出失败：${t.message ?: t.javaClass.simpleName}"

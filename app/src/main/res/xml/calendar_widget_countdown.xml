@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:configure="com.pad8.wallpaper.CountdownConfigActivity"
+    android:initialLayout="@layout/calendar_widget_countdown"
+    android:previewImage="@drawable/widget_preview_countdown"
+    android:minWidth="108dp"
+    android:minHeight="104dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="2"
+    android:resizeMode="none"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen"
+    android:widgetFeatures="reconfigurable" />

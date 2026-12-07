@@ -971,6 +971,10 @@ fun BillPage(
                         showNewLedger = false
                         scope.launch {
                             val created = withContext(Dispatchers.IO) { repo.createLedger(n) }
+                            if (created == null) {
+                                onShowMessage("账本创建失败，请重试")
+                                return@launch
+                            }
                             activeLedgerId = created.id
                             prefs.activeLedgerId = created.id
                             onShowMessage("已创建账本「${created.name}」")
@@ -1002,7 +1006,9 @@ fun BillPage(
                     onClick = {
                         val n = name.trim()
                         renamingLedger = null
-                        scope.launch { withContext(Dispatchers.IO) { repo.renameLedger(lb.id, n) } }
+                        scope.launch {
+                            if (!withContext(Dispatchers.IO) { repo.renameLedger(lb.id, n) }) onShowMessage("账本改名失败，请重试")
+                        }
                     }
                 ) { Text("保存") }
             },
@@ -1019,8 +1025,8 @@ fun BillPage(
                 TextButton(onClick = {
                     deletingLedger = null
                     scope.launch {
-                        withContext(Dispatchers.IO) { repo.deleteLedger(lb.id) }
-                        onShowMessage("已删除账本「${lb.name}」")
+                        val deleted = withContext(Dispatchers.IO) { repo.deleteLedger(lb.id) }
+                        onShowMessage(if (deleted) "已删除账本「${lb.name}」" else "账本删除失败，请检查后重试")
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },

@@ -106,17 +106,19 @@ object WallpaperSetter {
         return buildCropped(ctx, file, out, target)
     }
 
-    fun apply(ctx: Context, file: File, alsoLock: Boolean): Pair<Boolean, String> {
+    internal data class ApplyResult(val ok: Boolean, val message: String, val unreadable: Boolean = false)
+
+    internal fun apply(ctx: Context, file: File, alsoLock: Boolean): ApplyResult {
         if (!file.exists()) {
             AppLog.d(ctx, "set", "壁纸文件不存在: ${file.name}")
-            return false to "壁纸文件不见了，请重新添加"
+            return ApplyResult(false, "壁纸文件不见了，请重新添加", unreadable = true)
         }
         val t0 = SystemClock.elapsedRealtime()
         val target = targetSize(ctx)
         val cropped = cropCacheFile(ctx, file, target)
         val cached = cropped.exists() && cropped.length() > 0L
         if (!ensureCropped(ctx, file, cropped, target)) {
-            return false to "图片读取失败"
+            return ApplyResult(false, "图片读取失败", unreadable = true)
         }
         val t1 = SystemClock.elapsedRealtime()
 
@@ -143,7 +145,7 @@ object WallpaperSetter {
                 ctx, "set",
                 "成功 ${file.name} 缓存=$cached 准备=${t1 - t0}ms 设置=${t2 - t1}ms 锁屏=$alsoLock"
             )
-            true to text
+            ApplyResult(true, text)
         } catch (t: Throwable) {
             // 缓存文件万一坏了，删掉重来一次；仍失败就走老的位图路径兜底
             AppLog.d(ctx, "set", "流式设置失败，尝试回退", t)
@@ -156,7 +158,7 @@ object WallpaperSetter {
                         cropped.inputStream().use { wm.setStream(it, null, true, WallpaperManager.FLAG_LOCK) }
                     }
                     AppLog.d(ctx, "set", "重试成功 ${file.name} 锁屏=$alsoLock")
-                    return true to (if (alsoLock) "桌面和锁屏壁纸已切换" else "桌面壁纸已切换")
+                    return ApplyResult(true, if (alsoLock) "桌面和锁屏壁纸已切换" else "桌面壁纸已切换")
                 } catch (t2: Throwable) {
                     AppLog.d(ctx, "set", "重试仍失败，改用位图直设", t2)
                 }
@@ -167,14 +169,14 @@ object WallpaperSetter {
 
     /** 兜底路径：解码成位图直接 setBitmap（旧逻辑，胜在稳） */
     @Suppress("DEPRECATION")
-    private fun applyViaBitmap(ctx: Context, file: File, alsoLock: Boolean): Pair<Boolean, String> {
+    private fun applyViaBitmap(ctx: Context, file: File, alsoLock: Boolean): ApplyResult {
         val target = targetSize(ctx)
         val bmp = try {
             decodeAndCrop(file, target.first, target.second)
         } catch (t: Throwable) {
             AppLog.d(ctx, "set", "兜底解码失败", t)
             null
-        } ?: return false to "图片读取失败"
+        } ?: return ApplyResult(false, "图片读取失败", unreadable = true)
         return try {
             val wm = WallpaperManager.getInstance(ctx)
             wm.setBitmap(bmp, null, true, WallpaperManager.FLAG_SYSTEM)
@@ -188,10 +190,10 @@ object WallpaperSetter {
                 }
             }
             AppLog.d(ctx, "set", "兜底成功 ${file.name}")
-            true to text
+            ApplyResult(true, text)
         } catch (t: Throwable) {
             AppLog.d(ctx, "set", "兜底也失败", t)
-            false to ("切换失败：" + (t.message ?: t.javaClass.simpleName))
+            ApplyResult(false, "切换失败：" + (t.message ?: t.javaClass.simpleName))
         } finally {
             bmp.recycle()
         }
@@ -230,12 +232,13 @@ object WallpaperSetter {
      * 优先只解码「需要的那块区域」：峰值内存比整图解码少一半以上，
      * 避免切换瞬间把系统内存挤爆（SystemUI 被回收就会出现长时间黑屏）。
      */
-    private fun decodeAndCrop(file: File, targetW: Int, targetH: Int): Bitmap? {
-        return try {
-            decodeCropRegion(file, targetW, targetH) ?: decodeCropLegacy(file, targetW, targetH)
-        } catch (t: Throwable) {
-            decodeCropLegacy(file, targetW, targetH)
+    internal fun decodeAndCrop(file: File, targetW: Int, targetH: Int): Bitmap? {
+        val region = try {
+            decodeCropRegion(file, targetW, targetH)
+        } catch (_: Exception) {
+            null
         }
+        return region ?: decodeCropLegacy(file, targetW, targetH)
     }
 
     private fun decodeCropRegion(file: File, targetW: Int, targetH: Int): Bitmap? {
@@ -332,6 +335,30 @@ object WallpaperSetter {
 /** 挑下一张并落盘设置 */
 object Rotator {
 
+    internal data class RandomPick(val index: Int, val attempted: Set<String>)
+
+    /** 在当前范围内不放回抽取。以文件名跟踪本轮，列表重排或增删后仍能续播。 */
+    internal fun drawRandom(pool: List<WallpaperItem>, currentFile: String?, previous: Set<String>): RandomPick {
+        val attempted = pool.mapTo(HashSet()) { it.fileName }
+        attempted.retainAll(previous)
+        val eligible = pool.indices.filter { pool[it].fileName != currentFile }.ifEmpty { listOf(0) }
+        val remaining = eligible.filter { pool[it].fileName !in attempted }
+        val index = if (remaining.isEmpty()) {
+            attempted.clear()
+            eligible.random()
+        } else {
+            remaining.random()
+        }
+        attempted.add(pool[index].fileName)
+        return RandomPick(index, attempted)
+    }
+
+    internal fun nextSequentialIndex(pool: List<WallpaperItem>, current: String?, unreadable: String?): Int {
+        val lastAttempt = pool.indexOfFirst { it.fileName == unreadable }
+        val currentIndex = pool.indexOfFirst { it.fileName == current }
+        return ((if (lastAttempt >= 0) lastAttempt else currentIndex) + 1) % pool.size
+    }
+
     fun switchToNext(ctx: Context): Pair<Boolean, String> {
         val repo = WallpaperRepo.get(ctx)
         val prefs = Prefs(ctx)
@@ -340,6 +367,7 @@ object Rotator {
 
         // 轮播范围：全部壁纸，或指定的一个分组
         var scopeName = "全部壁纸"
+        var groupId: String? = null
         var pool = all
         if (prefs.scopeMode == "group") {
             val gid = prefs.scopeGroupId
@@ -348,6 +376,7 @@ object Rotator {
                 val inGroup = all.filter { it.groupId == group.id }
                 if (inGroup.isNotEmpty()) {
                     pool = inGroup
+                    groupId = group.id
                     scopeName = "分组「${group.name}」"
                 } else {
                     AppLog.d(ctx, "switch", "分组「${group.name}」是空的，回退到全部壁纸")
@@ -357,20 +386,21 @@ object Rotator {
             }
         }
 
-        val current = pool.indexOfFirst { it.fileName == prefs.currentFile }
-        val next = when {
-            prefs.mode == "rand" -> {
-                if (pool.size <= 1) pool[0]
-                else pool.indices.filter { it != current }.random().let { pool[it] }
-            }
-            current < 0 -> pool[0]
-            else -> pool[(current + 1) % pool.size]
-        }
+        val currentFile = prefs.currentFile
+        val pick = if (prefs.mode == "rand") drawRandom(pool, currentFile, prefs.randomRound(groupId)) else null
+        val index = pick?.index ?: nextSequentialIndex(pool, currentFile, prefs.sequentialUnreadableFile)
+        val next = pool[index]
 
-        val (ok, msg) = WallpaperSetter.apply(ctx, repo.fileOf(next), prefs.lockEnabled)
+        val (ok, msg, unreadable) = WallpaperSetter.apply(ctx, repo.fileOf(next), prefs.lockEnabled)
+        if (pick != null) {
+            // 损坏图片本轮只尝试一次，下轮重试，避免剩下最后一张时卡住。
+            prefs.finishRandomPick(groupId, pick.attempted, if (ok) next.fileName else null)
+        } else if (unreadable) {
+            prefs.sequentialUnreadableFile = next.fileName
+        }
         if (ok) {
-            prefs.currentFile = next.fileName
-            val index = pool.indexOfFirst { it.id == next.id }
+            if (pick == null) prefs.currentFile = next.fileName
+            if (prefs.sequentialUnreadableFile != null) prefs.sequentialUnreadableFile = null
             return true to "$msg（$scopeName 第 ${index + 1} 张 / 共 ${pool.size} 张）"
         }
         return false to msg
@@ -403,6 +433,7 @@ object Switcher {
         val (ok, msg) = WallpaperSetter.apply(ctx, repo.fileOf(item), prefs.lockEnabled)
         if (ok) {
             prefs.currentFile = item.fileName
+            prefs.sequentialUnreadableFile = null
             prefs.lastSwitchAt = System.currentTimeMillis()
             prefs.lastSource = source
             prefs.lastMessage = msg
@@ -491,6 +522,8 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 runCatching { TodoReminder.rescheduleAll(ctx) }
                     .onFailure { AppLog.d(ctx, "boot", "待办提醒重排失败", it) }
+                runCatching { CalendarReminders.reschedule(ctx) }
+                    .onFailure { AppLog.d(ctx, "boot", "日历提醒重排失败", it) }
                 runCatching { runBlocking { Scheduler.ensure(ctx, forceRearm = true) } }
                     .onFailure { AppLog.d(ctx, "boot", "壁纸轮换重排失败", it) }
                 WidgetCore.refreshAll(ctx)
