@@ -24,8 +24,12 @@ internal data class CalendarItem(
     val lunar: Boolean,
     val annual: Boolean,
     val minute: Int?,
-    val reminder: Int?
+    val reminder: Int?,
+    val isSpecial: Boolean = false
 ) {
+    fun displayKind(showSpecial: Boolean): String =
+        if (showSpecial && isSpecial) "特殊 · ${kind.label}" else kind.label
+
     // 有具体时间的行程记录提前分钟数；全天事项记录当天的本地分钟数。
     fun reminderAt(day: LocalDate, zone: ZoneId): Long? {
         val setting = reminder ?: return null
@@ -63,6 +67,15 @@ internal object CalendarOccurrences {
                 .map { CalendarOccurrence(item, it) }
         }.sortedWith(order).toList()
 
+    fun specialLabels(occurrences: List<CalendarOccurrence>, showSpecial: Boolean): Map<LocalDate, String> {
+        if (!showSpecial) return emptyMap()
+        return occurrences.filter { it.item.isSpecial }.groupBy { it.date }.mapValues { (_, events) ->
+            val item = events.first().item
+            val label = if (item.kind == CalendarKind.EVENT) item.title.replace('\n', ' ').replace('\r', ' ') else item.kind.label
+            if (events.size == 1) label else "$label +${events.size - 1}"
+        }
+    }
+
     fun next(item: CalendarItem, after: Long, zone: ZoneId): CalendarOccurrence? {
         if (item.reminder == null) return null
         val year = Instant.ofEpochMilli(after).atZone(zone).year
@@ -98,7 +111,8 @@ internal class CalendarRepo private constructor(private val app: Context) {
                         row.getString("id"), row.getString("title"), CalendarKind.valueOf(row.getString("kind")),
                         LocalDate.ofEpochDay(row.getLong("date")), row.optBoolean("lunar"), row.optBoolean("annual"),
                         row.optInt("minute", -1).takeIf { it in 0..1439 },
-                        row.optInt("reminder", -1).takeIf { it >= 0 }
+                        row.optInt("reminder", -1).takeIf { it >= 0 },
+                        row.optBoolean("special", false)
                     )
                 }
             }
@@ -133,7 +147,8 @@ internal class CalendarRepo private constructor(private val app: Context) {
             items.forEach { item ->
                 rows.put(JSONObject().put("id", item.id).put("title", item.title).put("kind", item.kind.name)
                     .put("date", item.date.toEpochDay()).put("lunar", item.lunar).put("annual", item.annual)
-                    .put("minute", item.minute ?: -1).put("reminder", item.reminder ?: -1))
+                    .put("minute", item.minute ?: -1).put("reminder", item.reminder ?: -1)
+                    .put("special", item.isSpecial))
             }
             writeAtomicJson(file, rows.toString())
             cache = items
@@ -189,6 +204,9 @@ internal class CalendarPrefs(ctx: Context) {
     var showTodos: Boolean
         get() = prefs.getBoolean("todos", true)
         set(value) = updateDisplay("todos", value)
+    var showSpecialActivities: Boolean
+        get() = prefs.getBoolean("special_activities", true)
+        set(value) = updateDisplay("special_activities", value)
 
     private fun updateDisplay(key: String, enabled: Boolean) {
         if (prefs.getBoolean(key, true) == enabled) return

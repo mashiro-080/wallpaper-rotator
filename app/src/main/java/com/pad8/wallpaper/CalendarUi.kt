@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -51,6 +52,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -107,7 +109,7 @@ internal fun CalendarPage(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CalendarPageContent(
     layout: CalendarLayout,
@@ -143,6 +145,7 @@ private fun CalendarPageContent(
     val month = YearMonth.from(selected)
     var lunar by remember { mutableStateOf(prefs.showLunar) }
     var holidays by remember { mutableStateOf(prefs.showHolidays) }
+    var showSpecial by remember { mutableStateOf(prefs.showSpecialActivities) }
     var showTodos by remember { mutableStateOf(prefs.showTodos) }
     var options by remember { mutableStateOf(false) }
     var browseDate by remember { mutableStateOf(false) }
@@ -185,7 +188,6 @@ private fun CalendarPageContent(
         CalendarOccurrences.between(items.orEmpty(), grid.first(), grid.last())
     }
     val todaysEvents = remember(occurrences, selected) { occurrences.filter { it.date == selected } }
-    val marks = remember(occurrences, todos) { occurrences.mapTo(HashSet(todos.keys)) { it.date } }
 
     fun save(item: CalendarItem) {
         if (saving) return
@@ -238,10 +240,9 @@ private fun CalendarPageContent(
             ModuleHeaderTitle("日历", Modifier.weight(1f))
             ModuleHeaderActions(R.drawable.mascot_calendar, onReturnHub)
         }
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth().padding(horizontal = headerInset).padding(bottom = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             FilterChip(holidays, {
                 holidays = !holidays
@@ -251,6 +252,10 @@ private fun CalendarPageContent(
                 lunar = !lunar
                 prefs.showLunar = lunar
             }, { Text("农历") })
+            FilterChip(showSpecial, {
+                showSpecial = !showSpecial
+                prefs.showSpecialActivities = showSpecial
+            }, { Text("特殊活动") })
             Box {
                 TextButton(onClick = { options = true }, modifier = Modifier.width(36.dp),
                     contentPadding = PaddingValues(0.dp)) {
@@ -305,8 +310,18 @@ private fun CalendarPageContent(
                     label = "月历翻页"
                 ) { displayedMonth ->
                     val displayedGrid = remember(displayedMonth) { CalendarDates.monthGrid(displayedMonth) }
+                    val displayedOccurrences = if (displayedMonth == month) occurrences else remember(items, displayedGrid) {
+                        CalendarOccurrences.between(items.orEmpty(), displayedGrid.first(), displayedGrid.last())
+                    }
+                    val marks = remember(displayedOccurrences, todos) {
+                        displayedOccurrences.mapTo(HashSet(todos.keys)) { it.date }
+                    }
+                    val specialLabels = remember(displayedOccurrences, showSpecial) {
+                        CalendarOccurrences.specialLabels(displayedOccurrences, showSpecial)
+                    }
                     MonthCells(displayedGrid, selected, displayedMonth, lunar, holidays, marks, layout.spacious,
-                        dayHeight = layout.dayHeight, enabled = displayedMonth == month && !saving, onDay = ::go)
+                        dayHeight = layout.dayHeight, enabled = displayedMonth == month && !saving,
+                        specialLabels = specialLabels, onDay = ::go)
                 }
                 if (holidays && month.year !in 2025..2027) {
                     Text("该年仅显示节日名称", style = MaterialTheme.typography.labelSmall,
@@ -335,8 +350,10 @@ private fun CalendarPageContent(
                     }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(item.minute?.let(::formatCalendarMinute) ?: "全天", Modifier.width(53.dp), color = MaterialTheme.colorScheme.primary)
                         Text(item.title, Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                        Text(item.kind.label + if (item.annual) " · 每年" else "", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(item.displayKind(showSpecial) + if (item.annual) " · 每年" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (showSpecial && item.isSpecial) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 val due = todos[selected].orEmpty()
@@ -413,9 +430,11 @@ private fun MonthCells(
     days: List<LocalDate>, selected: LocalDate, month: YearMonth,
     showLunar: Boolean, showHolidays: Boolean, marks: Set<LocalDate>,
     spacious: Boolean, lunarPrimary: Boolean = false, dayHeight: Dp = 44.dp, enabled: Boolean = true,
+    specialLabels: Map<LocalDate, String> = emptyMap(),
     onDay: (LocalDate) -> Unit
 ) = Column(Modifier.fillMaxWidth()) {
     val colors = MaterialTheme.colorScheme
+    val cellHeight = if (specialLabels.isEmpty()) dayHeight else dayHeight * LocalDensity.current.fontScale.coerceAtLeast(1f)
     Row(Modifier.fillMaxWidth()) {
         weekday.forEach { label ->
             Box(Modifier.weight(1f).height(22.dp), contentAlignment = Alignment.Center) {
@@ -437,6 +456,7 @@ private fun MonthCells(
                 } else day.month == month.month
                 val marker = labels.badge
                 val secondary = if (lunarPrimary) "${day.monthValue}/${day.dayOfMonth}" else labels.cellCaption
+                val special = specialLabels[day]
                 val fill = when {
                     isSelected -> colors.primaryContainer
                     holiday?.rest == true -> colors.errorContainer.copy(alpha = 0.32f)
@@ -448,10 +468,13 @@ private fun MonthCells(
                     holiday?.rest == true -> colors.error
                     else -> colors.onSurface
                 }
-                Box(Modifier.weight(1f).height(dayHeight)
+                Box(Modifier.weight(1f).height(cellHeight)
                     .clip(RoundedCornerShape(8.dp)).background(fill)
                     .clickable(enabled = enabled && day.year in CalendarDates.supportedYears) { onDay(day) }
-                    .semantics { contentDescription = day.format(wholeDate) + (secondary?.let { " $it" } ?: "") + if (day in marks) " 有事项" else "" },
+                    .semantics {
+                        contentDescription = listOfNotNull(day.format(wholeDate), secondary,
+                            special?.let { "特殊活动 $it" } ?: "有事项".takeIf { day in marks }).joinToString("，")
+                    },
                     contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                         Text(if (lunarPrimary) lunar?.dayLabel().orEmpty() else day.dayOfMonth.toString(),
@@ -460,7 +483,15 @@ private fun MonthCells(
                         if (secondary != null) Text(secondary, color = emphasis, maxLines = 1,
                             overflow = TextOverflow.Ellipsis, fontSize = if (spacious) 11.sp else 9.sp,
                             lineHeight = if (spacious) 13.sp else 11.sp)
-                        if (day in marks) Box(Modifier.padding(top = 1.dp).size(4.dp).clip(CircleShape).background(colors.primary))
+                        if (special != null) {
+                            Text(special, Modifier.fillMaxWidth().padding(horizontal = 1.dp),
+                                color = if (isSelected) colors.onPrimaryContainer else colors.primary,
+                                fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis, fontSize = if (spacious) 11.sp else 9.sp,
+                                lineHeight = if (spacious) 13.sp else 11.sp)
+                        } else if (day in marks) {
+                            Box(Modifier.padding(top = 1.dp).size(4.dp).clip(CircleShape).background(colors.primary))
+                        }
                     }
                     if (marker.isNotEmpty()) Text(marker, Modifier.align(Alignment.TopEnd).padding(end = 2.dp),
                         fontSize = if (spacious) 10.sp else 8.sp, color = if (holiday?.work == true) colors.tertiary else colors.error)
@@ -553,6 +584,17 @@ internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftC
                         disabledIndicatorColor = Color.Transparent
                     )
                 )
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+                        .toggleable(
+                            value = draft.isSpecial, enabled = !saving, role = Role.Switch,
+                            onValueChange = { onDraftChange(draft.copy(isSpecial = it)) }
+                        ).padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("设为特殊活动", Modifier.weight(1f), style = text.bodyMedium)
+                    Switch(checked = draft.isSpecial, onCheckedChange = null, enabled = !saving)
+                }
                 val reminder: @Composable () -> Unit = {
                     Box {
                         val label = when {

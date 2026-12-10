@@ -23,12 +23,13 @@ internal data class CountdownConfig(
         val id = eventId ?: return CountdownTarget(title, date)
         val item = items.firstOrNull { it.id == id } ?: return null
         val upcoming = if (item.annual) CalendarOccurrences.nextOnOrAfter(item, today) else null
-        return CountdownTarget(item.title, upcoming ?: item.date)
+        return CountdownTarget(item.title, upcoming ?: item.date, item.isSpecial)
     }
 }
 
-internal data class CountdownTarget(val title: String, val date: LocalDate) {
+internal data class CountdownTarget(val title: String, val date: LocalDate, val isSpecial: Boolean = false) {
     fun daysFrom(today: LocalDate): Long = date.toEpochDay() - today.toEpochDay()
+    fun displayTitle(showSpecial: Boolean): String = if (showSpecial && isSpecial) "特殊 · $title" else title
 }
 
 internal class CountdownPrefs(ctx: Context) {
@@ -79,7 +80,8 @@ internal object CalendarCountdownWidget {
         background: Int,
         action: CalendarWidgetTapAction,
         type: CalendarWidgetType,
-        dayLabels: (LocalDate) -> CalendarDayLabels
+        dayLabels: (LocalDate) -> CalendarDayLabels,
+        showSpecial: Boolean
     ) {
         val prefs = CountdownPrefs(ctx)
         ids.forEach { id ->
@@ -111,13 +113,14 @@ internal object CalendarCountdownWidget {
                 val caption = listOfNotNull(labels.lunar?.label(), labels.holidayCaption).joinToString(" · ")
                 val dateText = target.date.format(dateFormat)
                 val tap = CalendarLinks.widgetTap(ctx, target.date, action)
-                views.setTextViewText(R.id.countdown_title, target.title)
+                val title = target.displayTitle(showSpecial)
+                views.setTextViewText(R.id.countdown_title, title)
                 views.setTextViewText(R.id.countdown_days, daysText)
                 views.setTextViewText(R.id.countdown_date, if (caption.isEmpty()) dateText else "$dateText\n$caption")
                 views.setContentDescription(R.id.countdown_date,
                     listOf(dateText, labels.detail()).filter { it.isNotEmpty() }.joinToString(" · "))
                 views.setContentDescription(R.id.countdown_days, daysText)
-                views.setContentDescription(R.id.countdown_title, "${target.title}，更改倒计时")
+                views.setContentDescription(R.id.countdown_title, "$title，更改倒计时")
                 views.setOnClickPendingIntent(R.id.countdown_title, configure)
                 views.setOnClickPendingIntent(R.id.countdown_date, tap)
                 views.setOnClickPendingIntent(R.id.countdown_card, tap)

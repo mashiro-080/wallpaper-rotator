@@ -174,13 +174,14 @@ internal class QuickAddCalendarModel : ViewModel() {
 private val calendarDraftSaver = listSaver<CalendarItem, Any>(
     save = { item ->
         listOf(item.id, item.title, item.kind.name, item.date.toEpochDay(), item.lunar, item.annual,
-            item.minute ?: -1, item.reminder ?: -1)
+            item.minute ?: -1, item.reminder ?: -1, item.isSpecial)
     },
     restore = { fields ->
         CalendarItem(
             fields[0] as String, fields[1] as String, CalendarKind.valueOf(fields[2] as String),
             LocalDate.ofEpochDay(fields[3] as Long), fields[4] as Boolean, fields[5] as Boolean,
-            (fields[6] as Int).takeIf { it >= 0 }, (fields[7] as Int).takeIf { it >= 0 }
+            (fields[6] as Int).takeIf { it >= 0 }, (fields[7] as Int).takeIf { it >= 0 },
+            fields.getOrNull(8) == true
         )
     }
 )

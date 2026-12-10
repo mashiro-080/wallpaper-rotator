@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.text.SpannableString
+import android.text.SpannableStringBuilder
 import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.view.View
 import android.widget.RemoteViews
@@ -89,7 +91,10 @@ internal object CalendarWidgets {
         val data = WidgetCalendar(ctx, today, zone, calendarPrefs, colors, background, action)
         active.forEach { (kind, widgetIds) ->
             runCatching {
-                if (kind.countdown) CalendarCountdownWidget.update(ctx, manager, widgetIds, data.items, today, colors, background, action, kind, data::labels)
+                if (kind.countdown) CalendarCountdownWidget.update(
+                    ctx, manager, widgetIds, data.items, today, colors, background, action, kind,
+                    data::labels, calendarPrefs.showSpecialActivities
+                )
                 else manager.updateAppWidget(widgetIds, data.views(kind))
             }.onFailure { AppLog.d(ctx, "calendar", "刷新日历组件失败 (${kind.name})", it) }
         }
@@ -120,11 +125,16 @@ private class WidgetCalendar(
 ) {
     private val showLunar = prefs.showLunar
     private val showHolidays = prefs.showHolidays
+    private val showSpecial = prefs.showSpecialActivities
     val items by lazy(LazyThreadSafetyMode.NONE) { CalendarRepo.get(ctx).load().orEmpty() }
     private val todos by lazy(LazyThreadSafetyMode.NONE) {
         if (prefs.showTodos) CalendarOccurrences.todos(MemoRepo.get(ctx).loadTodos(), zone) else emptyMap()
     }
     private val dayLabels = mutableMapOf<LocalDate, CalendarDayLabels>()
+    private val occurrenceCache = mutableMapOf<Pair<LocalDate, LocalDate>, List<CalendarOccurrence>>()
+
+    private fun occurrences(from: LocalDate, to: LocalDate): List<CalendarOccurrence> =
+        occurrenceCache.getOrPut(from to to) { CalendarOccurrences.between(items, from, to) }
 
     fun labels(day: LocalDate): CalendarDayLabels = dayLabels.getOrPut(day) {
         CalendarDates.labels(day, showLunar, showHolidays)
@@ -151,11 +161,14 @@ private class WidgetCalendar(
     private fun RemoteViews.bindToday() {
         val labels = labels(today)
         val weekdayAndLunar = listOfNotNull("周${weekday(today)}", labels.lunar?.label()).joinToString(" · ")
-        val detail = listOfNotNull(weekdayAndLunar, labels.holidayCaption).joinToString("\n")
+        val special = CalendarOccurrences.specialLabels(occurrences(today, today), showSpecial)[today]
+        val detail = if (special == null) listOfNotNull(weekdayAndLunar, labels.holidayCaption).joinToString("\n")
+        else appendSpecialLine(listOfNotNull(weekdayAndLunar, labels.holidayCaption).joinToString(" · "), special, today)
         setTextViewText(R.id.calendar_widget_title, "${today.monthValue} 月 ${today.dayOfMonth} 日")
         setTextViewText(R.id.calendar_widget_detail, detail)
         setContentDescription(R.id.calendar_widget_detail,
-            listOf("周${weekday(today)}", labels.detail()).filter { it.isNotEmpty() }.joinToString(" · "))
+            listOfNotNull("周${weekday(today)}", labels.detail().takeIf { it.isNotEmpty() },
+                special?.let { "特殊活动 $it" }).joinToString(" · "))
         setTextColor(R.id.calendar_widget_title, colors.onSurface.toArgb())
         setTextColor(R.id.calendar_widget_detail, colors.onSurfaceVariant.toArgb())
         setOnClickPendingIntent(R.id.calendar_widget_body, tap(today))
@@ -164,13 +177,19 @@ private class WidgetCalendar(
     private fun RemoteViews.bindWeek() {
         val start = CalendarDates.weekStart(today)
         val days = List(7) { start.plusDays(it.toLong()) }
-        bindDays(days, markedDays(days), compact = true)
+        val events = occurrences(days.first(), days.last())
+        bindDays(
+            days, events.mapTo(HashSet()) { it.date },
+            CalendarOccurrences.specialLabels(events, showSpecial), compact = true
+        )
     }
 
     private fun RemoteViews.bindMonth(showAgenda: Boolean) {
         val month = YearMonth.from(today)
         val days = CalendarDates.monthGrid(month)
-        val marked = markedDays(days)
+        val events = occurrences(days.first(), days.last())
+        val marked = events.mapTo(HashSet()) { it.date }
+        val specialLabels = CalendarOccurrences.specialLabels(events, showSpecial)
         bindHeader("${month.year} 年 ${month.monthValue} 月")
         removeAllViews(R.id.calendar_widget_rows)
         val week = RemoteViews(ctx.packageName, R.layout.calendar_widget_week)
@@ -181,7 +200,7 @@ private class WidgetCalendar(
         addView(R.id.calendar_widget_rows, week)
         days.chunked(7).forEach { row ->
             addView(R.id.calendar_widget_rows, RemoteViews(ctx.packageName, R.layout.calendar_widget_week).apply {
-                bindDays(row, marked, compact = false)
+                bindDays(row, marked, specialLabels, compact = false)
             })
         }
 
@@ -209,18 +228,33 @@ private class WidgetCalendar(
         setOnClickPendingIntent(R.id.calendar_widget_add, CalendarLinks.widgetTap(ctx, today, action, addInApp = true))
     }
 
-    private fun markedDays(days: List<LocalDate>): Set<LocalDate> =
-        CalendarOccurrences.between(items, days.first(), days.last()).mapTo(HashSet()) { it.date }
+    private fun appendSpecialLine(text: CharSequence, special: String, day: LocalDate): CharSequence =
+        SpannableStringBuilder(text).append("\n").apply {
+            val start = length
+            append(special)
+            val accent = if (day == today) colors.onPrimaryContainer else colors.primary
+            setSpan(ForegroundColorSpan(accent.toArgb()), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(RelativeSizeSpan(0.86f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
 
-    private fun RemoteViews.bindDays(days: List<LocalDate>, marked: Set<LocalDate>, compact: Boolean) {
+    private fun RemoteViews.bindDays(
+        days: List<LocalDate>, marked: Set<LocalDate>, specialLabels: Map<LocalDate, String>, compact: Boolean
+    ) {
         days.forEachIndexed { index, day ->
             val cell = cells[index]
             val labels = labels(day)
             val holiday = labels.holiday
             val hasItem = day in marked || day in todos
-            val label = "${day.dayOfMonth}${labels.badge}${if (hasItem) "•" else ""}"
-            val text = if (compact) weekLabel(day, label, labels.cellCaption)
-            else listOfNotNull(label, labels.cellCaption).joinToString("\n")
+            val special = specialLabels[day]
+            val label = "${day.dayOfMonth}${labels.badge}${if (hasItem && special == null) "•" else ""}"
+            val text = when {
+                compact && special == null -> weekLabel(day, label, labels.cellCaption)
+                special != null -> {
+                    val heading = if (compact) "${weekday(day)} $label" else label
+                    appendSpecialLine(listOfNotNull(heading, labels.cellCaption).joinToString("\n"), special, day)
+                }
+                else -> listOfNotNull(label, labels.cellCaption).joinToString("\n")
+            }
             val color = when {
                 day == today -> colors.onPrimaryContainer
                 !compact && day.month != today.month -> colors.onSurfaceVariant.copy(alpha = 0.65f)
@@ -239,7 +273,7 @@ private class WidgetCalendar(
             setContentDescription(cell, listOfNotNull(
                 "${day.format(dayFormat)} 周${weekday(day)}",
                 labels.detail().takeIf { it.isNotEmpty() },
-                "有事项".takeIf { hasItem }
+                special?.let { "特殊活动 $it" } ?: "有事项".takeIf { hasItem }
             ).joinToString("，"))
             setOnClickPendingIntent(cell, tap(day))
         }
@@ -258,12 +292,17 @@ private class WidgetCalendar(
     }
 
     private fun agendaLines(from: LocalDate, to: LocalDate): List<AgendaLine> {
-        val events = CalendarOccurrences.between(items, from, to)
-            .map { AgendaLine(it.date, it.item.minute ?: -1, "${it.item.kind.label} · ${it.item.title}") }
+        val events = occurrences(from, to)
+            .map {
+                AgendaLine(
+                    it.date, it.item.minute ?: -1, "${it.item.displayKind(showSpecial)} · ${it.item.title}",
+                    special = showSpecial && it.item.isSpecial
+                )
+            }
         val upcomingTodos = todos.filterKeys { it in from..to }.flatMap { (day, list) ->
             list.map { AgendaLine(day, 1440, "待办 · ${it.title}") }
         }
-        return (events + upcomingTodos).sortedWith(compareBy({ it.date }, { it.minute }))
+        return (events + upcomingTodos).sortedWith(compareBy<AgendaLine> { it.date }.thenByDescending { it.special }.thenBy { it.minute })
     }
 
     private fun AgendaLine.format(includeDate: Boolean): String {
@@ -275,7 +314,7 @@ private class WidgetCalendar(
         return listOfNotNull(date, clock, title).joinToString(" ")
     }
 
-    private data class AgendaLine(val date: LocalDate, val minute: Int, val title: String)
+    private data class AgendaLine(val date: LocalDate, val minute: Int, val title: String, val special: Boolean = false)
 
     private companion object {
         val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d")
