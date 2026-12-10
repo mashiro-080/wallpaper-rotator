@@ -67,6 +67,17 @@
             android:background="#38FFFFFF"
             android:contentDescription="@null" />
 
+        <TextView
+            android:id="@+id/todo_widget_calendar_today"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingBottom="2dp"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
         <ListView
             android:id="@+id/todo_widget_list"
             android:layout_width="match_parent"

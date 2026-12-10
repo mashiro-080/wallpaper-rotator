@@ -6,14 +6,7 @@
     android:background="@drawable/widget_clip_bg"
     android:clipToOutline="true">
 
-    <ImageView
-        android:id="@+id/countdown_backdrop"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:contentDescription="@null"
-        android:scaleType="fitXY" />
-
-    <LinearLayout
+    <LinearLayout android:id="@+id/calendar_widget_body"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
@@ -39,7 +32,7 @@
             android:id="@+id/countdown_days"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="57"
+            android:layout_weight="53"
             android:gravity="center"
             android:includeFontPadding="false"
             android:maxLines="2"
@@ -53,11 +46,11 @@
             android:id="@+id/countdown_date"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="20"
+            android:layout_weight="24"
             android:gravity="center"
             android:includeFontPadding="false"
             android:ellipsize="end"
-            android:maxLines="1"
+            android:maxLines="2"
             android:autoSizeTextType="uniform"
             android:autoSizeMinTextSize="8sp"
             android:autoSizeMaxTextSize="13sp"

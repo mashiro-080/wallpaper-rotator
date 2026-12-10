@@ -9,5 +9,5 @@
     android:targetCellHeight="2"
     android:resizeMode="none"
     android:updatePeriodMillis="0"
-    android:widgetCategory="home_screen"
-    android:widgetFeatures="reconfigurable" />
+    android:widgetFeatures="reconfigurable"
+    android:widgetCategory="home_screen" />

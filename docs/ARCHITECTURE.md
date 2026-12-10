@@ -11,14 +11,15 @@
 | `Ui.kt` | 启动选择页（Hub）、壁纸轮播与分组管理、设置页（保活/主题/记事独立备份）及全局导航框架 |
 | `Data.kt` | 壁纸库（文件 + JSON 索引 + 分组）、全局设置 `Prefs`、启动方式配置 |
 | `Engine.kt` | 壁纸裁剪缓存与写入、轮换逻辑、`AlarmManager` + `WorkManager` 错峰调度、开机/时间变更接收器、电源与权限辅助 |
-| `Widget.kt` | 两款壁纸桌面小组件（带按钮 / 纯净）、`WidgetCore` 位图缓存复用与 Binder 像素上限保护 |
+| `Widget.kt` | 两款壁纸桌面小组件（纯净横版 / 竖版 1×2）、`WidgetCore` 位图缓存复用与 Binder 像素上限保护 |
 | `IdleSwitchJobService.kt` | 设备空闲（灭屏）时执行的补切换任务 |
 | `MemoData.kt` | 待办与备忘录持久化、分类管理、损坏 JSON `.corrupt.*.json` 隔离备份 |
 | `MemoUi.kt` | 待办列表、小米笔记风全屏图文备忘录（800dp 平板阅读列 + 附图画廊 + 大图预览） |
 | `MemoExport.kt` | 备忘录 1080px 主题高清长图渲染存相册（`MediaStore`）+ 记事独立 `.zip` 完整备份/无损合并导入 |
 | `TodoReminder.kt` | 待办定时闹钟调度与提醒通知接收器 |
-| `TodoWidget.kt` | `2×2` / `4×2` / `2×4` 待办小组件（含局部壁纸虚化、坐标校准）、桌面勾选与独立空任务栈 `QuickAddTodoActivity` |
-| `BillData.kt` | 多账本、账单流水、`PendingBill` 待确认支出暂存池、商户分类记忆、捕获日志、统计聚合与 JSON 备份 |
+| `TodoWidget.kt` | `2×2` / `2×4` 待办小组件（含局部壁纸虚化、坐标校准）、桌面勾选与独立空任务栈 `QuickAddTodoActivity` |
+| `BillData.kt` | 多账本、账单流水、`PendingBill` 待确认支出暂存池、商户分类记忆、自动入账规则、捕获日志、统计聚合与 JSON 备份 |
+| `BillAutoPolicy.kt` | 自动入账回执校验、商户标识与待确认分类建议 |
 | `BillCapture.kt` | 通知解析与监听（含 `requestRebind` 自愈）、无障碍支付/转账页尾沿防抖识别与隐私隔离、`BillCaptureDispatcher` 错峰防覆盖重拉、`BillOverlayBanner` 双通道悬浮条、`BillQuickConfirmActivity` 模式 A 确认抽屉 |
 | `BillOcr.kt` | 纯离线 Google ML Kit 中文 OCR 引擎（`BillOcrEngine`）+ 零轮询 `ContentObserver` 截屏监听（`BillScreenshotObserver`） |
 | `BillUi.kt` | 记账主界面、顶部「待确认支出」卡片、「识图记账」相册批量 OCR、多账本统计图表、记账×备忘录联动生成与常驻 5 权限设置页 |
@@ -37,7 +38,7 @@ filesDir/
   todos.json           待办清单
   memos.json           图文备忘录
   bill_ledgers.json    多账本配置
-  bill_records.json    记账明细流水和入账确认凭据
+  bill_records.json    记账明细、入账确认凭据与本机自动记账规则
   bill_pending.json    「待确认支出」暂存池（捕获第 0 毫秒原子落盘）
   bill_capture_log.json 捕获诊断日志
   app_log.txt          异步运行日志
@@ -80,7 +81,9 @@ BillScreenshotObserver / 相册「识图记账」（纯离线 ML Kit 中文 OCR�
                                                                             └─ 650ms 仍被拦截 → BillOverlayBanner 双通道悬浮条 + 单槽位通知
 ```
 
-`BillRepo` 在同一次原子写入中保存正式流水和待确认条目的 ID，再清理暂存池。若清理失败，重启后仍可用流水文件中的 ID 避免重复入账。仓库可读取旧版数组格式的流水，导出备份继续使用原有 JSON 格式。
+`BillRepo` 在同一次原子写入中保存正式流水、待确认条目的 ID 及用户勾选的商家规则，再清理暂存池。若清理失败，重启后仍可用流水文件中的 ID 避免重复入账。仓库可读取旧版数组格式的流水，JSON 备份保存流水的自动记账标记，本机入账规则保存在流水仓库。
+
+设置默认使用手动记账。自动模式在暂存之后检查近期已付款的回执、金额和稳定凭据，再匹配固定默认账本、商户及渠道；匹配支出分类规则时直接写入流水。其余捕获继续走悬浮确认流程，超时留在暂存池。
 
 ## 关键设计决定
 

@@ -337,11 +337,8 @@ class Prefs(ctx: Context) {
         }
 
     /** 主题强调色 key（见 ACCENTS） */
-    var themeAccent: String
-        get() = sp.getString("accent", "violet") ?: "violet"
-        set(v) {
-            sp.edit().putString("accent", v).apply()
-        }
+    val themeAccent: String
+        get() = if (themeAppearance == "auto") autoAccent else "slate"
 
     /** 外观：auto 跟随系统 / light 浅色 / dark 深色 */
     var themeAppearance: String
@@ -384,7 +381,7 @@ class Prefs(ctx: Context) {
     var autoAccent: String
         get() = sp.getString("autoAccent", null)
             ?: sp.getString("lastAccent", null)
-            ?: themeAccent
+            ?: sp.getString("accent", "violet") ?: "violet"
         set(v) {
             sp.edit().putString("autoAccent", v).apply()
         }

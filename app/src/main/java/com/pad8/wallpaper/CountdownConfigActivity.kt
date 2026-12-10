@@ -1,7 +1,6 @@
 package com.pad8.wallpaper
 
 import android.appwidget.AppWidgetManager
-import android.content.ComponentName
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -25,7 +24,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,8 +58,10 @@ class CountdownConfigActivity : ComponentActivity() {
         val result = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
         setResult(RESULT_CANCELED, result)
         val app = applicationContext
-        val provider = AppWidgetManager.getInstance(app).getAppWidgetInfo(id)?.provider
-        if (provider != ComponentName(app, CalendarCountdownProvider::class.java)) {
+        val manager = AppWidgetManager.getInstance(app)
+        val provider = manager.getAppWidgetInfo(id)?.provider
+        val kind = CalendarWidgetType.entries.firstOrNull { it.countdown && it.component(app) == provider }
+        if (kind == null) {
             finish()
             return
         }
@@ -74,10 +74,13 @@ class CountdownConfigActivity : ComponentActivity() {
             BiZhiTheme(ThemeHolder.accentKey, ThemeHolder.appearance) {
                 CountdownConfigScreen(initial, onCancel = ::finish) { config ->
                     val stored = withContext(Dispatchers.IO) {
-                        if (AppWidgetManager.getInstance(app).getAppWidgetInfo(id)?.provider != provider) return@withContext false
+                        if (manager.getAppWidgetInfo(id)?.provider != provider) return@withContext false
                         if (!prefs.save(id, config)) return@withContext false
-                        runCatching { CalendarWidgets.refresh(app) }
-                            .onFailure { AppLog.d(app, "calendar", "倒计时组件刷新失败", it); CalendarWidgets.refreshSoon(app) }
+                        runCatching { CalendarWidgets.refresh(app, kind, intArrayOf(id)) }
+                            .onFailure {
+                                AppLog.d(app, "calendar", "刷新倒计时组件失败", it)
+                                CalendarWidgets.refreshSoon(app)
+                            }
                         true
                     }
                     if (stored) {
@@ -92,6 +95,7 @@ class CountdownConfigActivity : ComponentActivity() {
 }
 
 private val targetFormat = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日")
+private data class CountdownEvent(val item: CalendarItem, val date: LocalDate)
 
 @Composable
 private fun CountdownConfigScreen(
@@ -104,11 +108,10 @@ private fun CountdownConfigScreen(
     val scope = rememberCoroutineScope()
     val today = remember { LocalDate.now() }
     val revision by repo.revision.collectAsState()
-    var events by remember { mutableStateOf<List<CalendarItem>>(emptyList()) }
+    var events by remember { mutableStateOf<List<CountdownEvent>>(emptyList()) }
     var custom by rememberSaveable { mutableStateOf(initial?.eventId == null) }
     var title by rememberSaveable { mutableStateOf(initial?.takeIf { it.eventId == null }?.title.orEmpty()) }
     var epochDay by rememberSaveable { mutableLongStateOf((initial?.date ?: today).toEpochDay()) }
-    var backgroundName by rememberSaveable { mutableStateOf((initial?.background ?: CountdownBackground.GRADIENT).name) }
     var targetEvent by rememberSaveable { mutableStateOf(initial?.eventId) }
     var datePicker by remember { mutableStateOf(false) }
     var eventPicker by remember { mutableStateOf(false) }
@@ -117,16 +120,16 @@ private fun CountdownConfigScreen(
 
     LaunchedEffect(revision) {
         events = withContext(Dispatchers.IO) {
-            repo.load().orEmpty().sortedBy { item ->
-                if (item.annual) CalendarOccurrences.nextOnOrAfter(item, today) ?: item.date else item.date
-            }
+            repo.load().orEmpty().map { item ->
+                val date = CalendarOccurrences.nextOnOrAfter(item, today) ?: item.date
+                CountdownEvent(item, date)
+            }.sortedBy { it.date }
         }
     }
     val day = LocalDate.ofEpochDay(epochDay)
-    val background = CountdownBackground.valueOf(backgroundName)
-    val selected = remember(events, targetEvent) { events.firstOrNull { it.id == targetEvent } }
-    val target = if (custom) CountdownConfig(null, title.trim(), day, background) else selected?.let {
-        CountdownConfig(it.id, it.title, it.date, background)
+    val selected = remember(events, targetEvent) { events.firstOrNull { it.item.id == targetEvent } }
+    val target = if (custom) CountdownConfig(null, title.trim(), day) else selected?.let {
+        CountdownConfig(it.item.id, it.item.title, it.item.date)
     }
 
     Surface(Modifier.fillMaxSize()) {
@@ -144,21 +147,13 @@ private fun CountdownConfigScreen(
                     OutlinedButton(onClick = { datePicker = true }, enabled = !saving) { Text(day.format(targetFormat)) }
                 } else {
                     OutlinedButton(onClick = { eventPicker = true }, enabled = !saving) {
-                        Text(selected?.title ?: "选择日历事项", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(selected?.item?.title ?: "选择日历事项", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     if (selected != null) {
-                        val eventDate = if (selected.annual) CalendarOccurrences.nextOnOrAfter(selected, today) ?: selected.date else selected.date
-                        Text(eventDate.format(targetFormat), style = MaterialTheme.typography.bodyMedium)
+                        Text(selected.date.format(targetFormat), style = MaterialTheme.typography.bodyMedium)
                     }
                 }
-                HorizontalDivider()
-                Text("背景", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CountdownBackground.entries.forEach { style ->
-                        FilterChip(style == background, { backgroundName = style.name }, { Text(style.label) }, enabled = !saving)
-                    }
-                }
-                Text("添加后，点小组件上的日期可更改目标和背景。", style = MaterialTheme.typography.bodySmall,
+                Text("添加后，点小组件上的标题可更改目标。背景和日期点击方式可在应用设置中更改。", style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (errored) Text("小组件设置保存失败，请重试", color = MaterialTheme.colorScheme.error)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -187,8 +182,7 @@ private fun CountdownConfigScreen(
         text = {
             if (events.isEmpty()) Text("还没有日历事项，可以先使用自定义日期。")
             else LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                items(events, key = { it.id }) { item ->
-                    val date = if (item.annual) CalendarOccurrences.nextOnOrAfter(item, today) ?: item.date else item.date
+                items(events, key = { it.item.id }) { (item, date) ->
                     Column(Modifier.fillMaxWidth().clickable {
                         targetEvent = item.id
                         eventPicker = false

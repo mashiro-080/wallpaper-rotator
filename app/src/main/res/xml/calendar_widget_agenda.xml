@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:initialLayout="@layout/calendar_widget_agenda"
-    android:previewImage="@drawable/mascot_calendar"
+    android:previewImage="@drawable/widget_preview_cal_agenda"
     android:minWidth="210dp"
     android:minHeight="102dp"
     android:targetCellWidth="4"

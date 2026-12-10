@@ -4,32 +4,20 @@ import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.RectF
-import android.graphics.Shader
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.RelativeSizeSpan
 import android.widget.RemoteViews
 import androidx.compose.material3.ColorScheme
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 
-internal enum class CountdownBackground(val label: String) {
-    GRADIENT("主题浅渐变"), FROSTED("半透明磨砂")
-}
-
 internal data class CountdownConfig(
     val eventId: String?,
     val title: String,
-    val date: LocalDate,
-    val background: CountdownBackground
+    val date: LocalDate
 ) {
     fun resolve(items: List<CalendarItem>, today: LocalDate): CountdownTarget? {
         val id = eventId ?: return CountdownTarget(title, date)
@@ -51,14 +39,13 @@ internal class CountdownPrefs(ctx: Context) {
             val obj = JSONObject(raw)
             val day = LocalDate.ofEpochDay(obj.getLong("date"))
             if (day.year !in CalendarDates.supportedYears) return@runCatching null
-            CountdownConfig(obj.optString("event").takeIf { it.isNotEmpty() }, obj.getString("title"), day,
-                CountdownBackground.entries.firstOrNull { it.name == obj.optString("background") } ?: CountdownBackground.GRADIENT)
+            CountdownConfig(obj.optString("event").takeIf { it.isNotEmpty() }, obj.getString("title"), day)
         }.getOrNull()
     }
 
     fun save(id: Int, config: CountdownConfig): Boolean {
         val obj = JSONObject().put("event", config.eventId.orEmpty()).put("title", config.title)
-            .put("date", config.date.toEpochDay()).put("background", config.background.name)
+            .put("date", config.date.toEpochDay())
         return prefs.edit().putString(id.toString(), obj.toString()).commit()
     }
 
@@ -89,48 +76,53 @@ internal object CalendarCountdownWidget {
         items: List<CalendarItem>,
         today: LocalDate,
         colors: ColorScheme,
-        dark: Boolean
+        background: Int,
+        action: CalendarWidgetTapAction,
+        type: CalendarWidgetType,
+        dayLabels: (LocalDate) -> CalendarDayLabels
     ) {
         val prefs = CountdownPrefs(ctx)
-        val backgrounds = mutableMapOf<CountdownBackground, Bitmap>()
-        try {
-            ids.forEach { id ->
-                val config = prefs.load(id)
-                val target = config?.resolve(items, today)
-                val theme = config?.background ?: CountdownBackground.GRADIENT
-                val backdrop = backgrounds.getOrPut(theme) { paint(ctx, theme, colors, dark) }
-                val views = RemoteViews(ctx.packageName, R.layout.calendar_widget_countdown)
-                views.setImageViewBitmap(R.id.countdown_backdrop, backdrop)
-                views.setTextColor(R.id.countdown_title, colors.onSurface.toArgb())
-                views.setTextColor(R.id.countdown_days, colors.onPrimaryContainer.toArgb())
-                views.setTextColor(R.id.countdown_date, colors.onSurfaceVariant.toArgb())
+        ids.forEach { id ->
+            val config = prefs.load(id)
+            val target = config?.resolve(items, today)
+            val views = RemoteViews(ctx.packageName, type.layout)
+            views.setInt(R.id.calendar_widget_body, "setBackgroundColor", background)
+            views.setTextColor(R.id.countdown_title, colors.onSurface.toArgb())
+            views.setTextColor(R.id.countdown_days, colors.onPrimaryContainer.toArgb())
+            views.setTextColor(R.id.countdown_date, colors.onSurfaceVariant.toArgb())
 
-                val configure = PendingIntent.getActivity(
-                    ctx, id, Intent(ctx, CountdownConfigActivity::class.java)
-                        .setAction(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE)
-                        .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                if (target == null) {
-                    views.setTextViewText(R.id.countdown_title, if (config == null) "设置倒计时" else "日历事项不可用")
-                    views.setTextViewText(R.id.countdown_days, "")
-                    views.setTextViewText(R.id.countdown_date, "点此选择日期")
-                    views.setOnClickPendingIntent(R.id.countdown_card, configure)
-                } else {
-                    val remaining = target.daysFrom(today)
-                    views.setTextViewText(R.id.countdown_title, target.title)
-                    views.setTextViewText(R.id.countdown_days, countdownText(remaining))
-                    views.setTextViewText(R.id.countdown_date, target.date.format(dateFormat))
-                    views.setContentDescription(R.id.countdown_card, "${target.title}，${countdownText(remaining)}，${target.date.format(dateFormat)}")
-                    views.setOnClickPendingIntent(R.id.countdown_card, CalendarLinks.pending(ctx, target.date))
-                }
+            val configure = PendingIntent.getActivity(
+                ctx, id, Intent(ctx, CountdownConfigActivity::class.java)
+                    .setAction(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            if (target == null) {
+                views.setTextViewText(R.id.countdown_title, if (config == null) "设置倒计时" else "日历事项不可用")
+                views.setTextViewText(R.id.countdown_days, "")
+                views.setTextViewText(R.id.countdown_date, "点此选择日期")
+                views.setOnClickPendingIntent(R.id.countdown_card, configure)
                 views.setOnClickPendingIntent(R.id.countdown_date, configure)
-                views.setContentDescription(R.id.countdown_date, "更改倒计时")
-                manager.updateAppWidget(id, views)
+                views.setContentDescription(R.id.countdown_date, "设置倒计时")
+            } else {
+                val daysText = countdownText(target.daysFrom(today))
+                val labels = dayLabels(target.date)
+                val caption = listOfNotNull(labels.lunar?.label(), labels.holidayCaption).joinToString(" · ")
+                val dateText = target.date.format(dateFormat)
+                val tap = CalendarLinks.widgetTap(ctx, target.date, action)
+                views.setTextViewText(R.id.countdown_title, target.title)
+                views.setTextViewText(R.id.countdown_days, daysText)
+                views.setTextViewText(R.id.countdown_date, if (caption.isEmpty()) dateText else "$dateText\n$caption")
+                views.setContentDescription(R.id.countdown_date,
+                    listOf(dateText, labels.detail()).filter { it.isNotEmpty() }.joinToString(" · "))
+                views.setContentDescription(R.id.countdown_days, daysText)
+                views.setContentDescription(R.id.countdown_title, "${target.title}，更改倒计时")
+                views.setOnClickPendingIntent(R.id.countdown_title, configure)
+                views.setOnClickPendingIntent(R.id.countdown_date, tap)
+                views.setOnClickPendingIntent(R.id.countdown_card, tap)
             }
-        } finally {
-            backgrounds.values.forEach { it.recycle() }
+            manager.updateAppWidget(id, views)
         }
     }
 
@@ -143,41 +135,5 @@ internal object CalendarCountdownWidget {
             setSpan(RelativeSizeSpan(0.39f), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(0.42f), length - 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
-    }
-
-    private fun paint(ctx: Context, style: CountdownBackground, colors: ColorScheme, dark: Boolean): Bitmap {
-        val size = 224
-        val radiusDp = ctx.resources.getDimension(R.dimen.widget_corner_radius) / ctx.resources.displayMetrics.density
-        val radius = (radiusDp * size / 136f).coerceAtMost(size * 0.22f)
-        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bmp)
-        val rect = RectF(1f, 1f, size - 1f, size - 1f)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        if (style == CountdownBackground.GRADIENT) {
-            val tint = lerp(colors.surface, colors.primaryContainer, if (dark) 0.45f else 0.82f)
-            p.shader = LinearGradient(0f, 0f, 0f, size.toFloat(),
-                colors.surface.toArgb(), tint.toArgb(), Shader.TileMode.CLAMP)
-        } else {
-            p.color = todoWidgetFrostedFill(lightText = dark, alpha = if (dark) 198 else 185)
-        }
-        canvas.drawRoundRect(rect, radius, radius, p)
-        p.shader = null
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 1.6f
-        p.color = if (style == CountdownBackground.FROSTED) todoWidgetFrostedBorder(lightText = dark)
-            else colors.outlineVariant.toArgb()
-        canvas.drawRoundRect(rect, radius, radius, p)
-        return bmp
-    }
-}
-
-class CalendarCountdownProvider : CalendarWidgetProvider() {
-    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
-        CountdownPrefs(context).delete(appWidgetIds)
-        CalendarWidgets.refreshSoon(context)
-    }
-
-    override fun onRestored(context: Context, oldWidgetIds: IntArray, newWidgetIds: IntArray) {
-        CountdownPrefs(context).restore(oldWidgetIds, newWidgetIds)
     }
 }

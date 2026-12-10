@@ -39,20 +39,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 小组件 A：整块壁纸 + 右下角「换一张」按钮 -->
-        <receiver
-            android:name=".SwitchWidgetProvider"
-            android:exported="true"
-            android:label="@string/widget_label">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_info" />
-        </receiver>
-
-        <!-- 小组件 D：整块壁纸，无按钮，点哪都换 -->
+        <!-- 整块壁纸，点击切换 -->
         <receiver
             android:name=".PlainWidgetProvider"
             android:exported="true"
@@ -67,6 +54,7 @@
 
         <receiver
             android:name=".PortraitWidgetProvider"
+            android:icon="@drawable/ic_wallpaper_widget_portrait"
             android:exported="true"
             android:label="@string/widget_label_portrait">
             <intent-filter>
@@ -82,39 +70,7 @@
             android:name=".WidgetActionReceiver"
             android:exported="false" />
 
-        <receiver android:name=".CalendarMonthWidget" android:exported="true"
-            android:label="@string/calendar_widget_month">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_month" />
-        </receiver>
-
-        <receiver android:name=".CalendarAgendaWidget" android:exported="true"
-            android:label="@string/calendar_widget_agenda">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_agenda" />
-        </receiver>
-
-        <receiver android:name=".CalendarCountdownProvider" android:exported="true"
-            android:label="@string/calendar_widget_countdown">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_countdown" />
-        </receiver>
-
-        <receiver android:name=".CalendarReceiver" android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
-                <action android:name="android.intent.action.TIME_SET" />
-                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- 桌面待办小组件：保留 2x2 / 4x2 / 2x4 三个比例 -->
+        <!-- 桌面待办小组件 2x2 / 2x4 -->
         <receiver
             android:name=".TodoWidgetSmallProvider"
             android:exported="true"
@@ -127,17 +83,6 @@
                 android:resource="@xml/widget_info_todo_2x2" />
         </receiver>
 
-        <receiver
-            android:name=".TodoWidgetWideProvider"
-            android:exported="true"
-            android:label="@string/widget_label_todo_4x2">
-            <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-            </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_info_todo_4x2" />
-        </receiver>
 
         <receiver
             android:name=".TodoWidget2x4Provider"
@@ -149,6 +94,77 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_info_todo_2x4" />
+        </receiver>
+
+        <receiver android:name=".CalendarTodayWidget" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_today">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_today" />
+        </receiver>
+
+        <receiver android:name=".CalendarWeekWidget" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_week">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_week" />
+        </receiver>
+
+        <receiver android:name=".CalendarMonthWidget" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_month">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_month" />
+        </receiver>
+
+        <receiver android:name=".CalendarMonthAgendaWidget" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_month_agenda">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_month_agenda" />
+        </receiver>
+
+        <receiver android:name=".CalendarAgendaWidget" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_agenda">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_agenda" />
+        </receiver>
+
+        <receiver android:name=".CalendarCountdownProvider" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_countdown">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_countdown" />
+        </receiver>
+
+        <receiver android:name=".CalendarWideCountdownProvider" android:exported="false"
+            android:icon="@drawable/ic_calendar_widget"
+            android:label="@string/calendar_widget_countdown_wide">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/calendar_widget_countdown_wide" />
+        </receiver>
+
+        <receiver android:name=".CalendarReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
+            </intent-filter>
         </receiver>
 
         <service
@@ -174,6 +190,15 @@
             android:taskAffinity=""
             android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
             android:windowSoftInputMode="stateAlwaysVisible|adjustResize" />
+
+        <activity
+            android:name=".QuickAddCalendarActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.BiZhiLunBo.QuickAdd"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- 微信/支付宝付款后弹出的模式 A 独立记账确认卡片（空任务栈，不拉起主 App；移除 noHistory 防止主扫跳转支付结果页/商户小程序时被系统瞬间销毁） -->
         <activity

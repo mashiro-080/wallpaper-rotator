@@ -1,39 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="0dp"
     android:layout_weight="1" android:orientation="horizontal">
-    <TextView android:id="@+id/cal_w0" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w1" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w2" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w3" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w4" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w5" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
-    <TextView android:id="@+id/cal_w6" android:layout_width="0dp"
-        android:layout_height="match_parent" android:layout_weight="1" android:gravity="center"
-        android:includeFontPadding="false" android:maxLines="2" android:autoSizeTextType="uniform"
-        android:autoSizeMinTextSize="7sp" android:autoSizeMaxTextSize="12sp"
-        android:autoSizeStepGranularity="1sp" />
+    <TextView android:id="@+id/cal_w0" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w1" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w2" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w3" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w4" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w5" style="@style/CalendarWidgetCell" />
+    <TextView android:id="@+id/cal_w6" style="@style/CalendarWidgetCell" />
 </LinearLayout>

@@ -22,19 +22,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 小组件的公共逻辑。
- * 带按钮、纯净横版和纯净竖版共用当前壁纸预览与点击切换。
+ * 纯净横版和纯净竖版共用当前壁纸预览与点击切换。
  */
 object WidgetCore {
 
     const val ACTION_SWITCH = "com.pad8.wallpaper.WIDGET_SWITCH"
 
-    enum class Style { BUTTON, PLAIN, PORTRAIT }
+    enum class Style { PLAIN, PORTRAIT }
 
     /** 刷新所有壁纸小组件实例 */
     fun refreshAll(ctx: Context) {
         try {
             val mgr = AppWidgetManager.getInstance(ctx)
-            refreshProvider(ctx, mgr, SwitchWidgetProvider::class.java, Style.BUTTON)
             refreshProvider(ctx, mgr, PlainWidgetProvider::class.java, Style.PLAIN)
             refreshProvider(ctx, mgr, PortraitWidgetProvider::class.java, Style.PORTRAIT)
         } catch (t: Throwable) {
@@ -80,29 +79,18 @@ object WidgetCore {
             val size = widgetSizePx(ctx, mgr, id, style)
             var width = size.first
             var height = size.second
-            val layout = if (style == Style.BUTTON) R.layout.widget_switch else R.layout.widget_plain
 
             // 万一 Binder 因为图片太大失败，就缩一半重试一次
             repeat(2) { attempt ->
-                val views = RemoteViews(ctx.packageName, layout)
+                val views = RemoteViews(ctx.packageName, R.layout.widget_plain)
                 val bmp = loadBackdrop(ctx, prefs.currentFile, width, height)
                 if (bmp != null) {
                     views.setImageViewBitmap(R.id.widget_bg, bmp)
                 } else {
                     views.setImageViewResource(R.id.widget_bg, R.mipmap.ic_launcher)
                 }
-                if (style == Style.BUTTON) {
-                    views.setTextViewText(R.id.widget_button, "换一张")
-                }
-                if (style == Style.PORTRAIT) {
-                    views.setContentDescription(R.id.widget_root, ctx.getString(R.string.widget_action_switch))
-                }
-                val pi = actionIntent(ctx, if (style == Style.BUTTON) 2001 else 2002)
-                views.setOnClickPendingIntent(R.id.widget_root, pi)
-                if (style == Style.BUTTON) {
-                    views.setOnClickPendingIntent(R.id.widget_button, pi)
-                    views.setOnClickPendingIntent(R.id.widget_bg, pi)
-                }
+                views.setContentDescription(R.id.widget_root, ctx.getString(R.string.widget_action_switch))
+                views.setOnClickPendingIntent(R.id.widget_root, actionIntent(ctx))
                 try {
                     mgr.updateAppWidget(id, views)
                     bmp?.recycle()
@@ -119,10 +107,10 @@ object WidgetCore {
         }
     }
 
-    private fun actionIntent(ctx: Context, requestCode: Int): PendingIntent {
+    private fun actionIntent(ctx: Context): PendingIntent {
         return PendingIntent.getBroadcast(
             ctx,
-            requestCode,
+            2002,
             Intent(ctx, WidgetActionReceiver::class.java).setAction(ACTION_SWITCH),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -241,7 +229,6 @@ abstract class WallpaperWidgetProvider(private val style: WidgetCore.Style) : Ap
     }
 }
 
-class SwitchWidgetProvider : WallpaperWidgetProvider(WidgetCore.Style.BUTTON)
 class PlainWidgetProvider : WallpaperWidgetProvider(WidgetCore.Style.PLAIN)
 class PortraitWidgetProvider : WallpaperWidgetProvider(WidgetCore.Style.PORTRAIT)
 

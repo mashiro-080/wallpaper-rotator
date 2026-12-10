@@ -40,7 +40,11 @@ data class BillRecord(
     val remark: String = "",
     val merchant: String = "",
     val channel: String = CHANNEL_MANUAL, // "wechat" | "alipay" | "manual"
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val autoBooked: Boolean = false,
+    val paymentTime: Long? = null,
+    val receiptKey: String = "",
+    val merchantKey: String = ""
 ) {
     companion object {
         const val TYPE_EXPENSE = "expense"
@@ -60,7 +64,10 @@ data class PendingBill(
     val merchant: String = "",
     val rawText: String = "",
     val timestamp: Long = System.currentTimeMillis(),
-    val sourceTag: String = "自动捕获"
+    val sourceTag: String = "自动捕获",
+    val merchantKey: String = "",
+    val paymentTime: Long? = null,
+    val receiptKey: String = ""
 )
 
 internal enum class BillSaveResult { SAVED, ALREADY_RESOLVED, WRITE_FAILED }
@@ -244,6 +251,7 @@ class BillRepo private constructor(private val ctx: Context) {
     private var catsCache: List<BillCategory>? = null
     private var recordsCache: List<BillRecord>? = null
     private var confirmedPendingIds: Set<String> = emptySet()
+    private var autoRules: List<BillAutoRule> = emptyList()
     private var memoryCache: Map<String, String>? = null
     private var pendingCache: List<PendingBill>? = null
 
@@ -322,7 +330,10 @@ class BillRepo private constructor(private val ctx: Context) {
                             merchant = o.optString("merchant", ""),
                             rawText = o.optString("rawText", ""),
                             timestamp = o.optLong("timestamp", System.currentTimeMillis()),
-                            sourceTag = o.optString("sourceTag", "自动捕获")
+                            sourceTag = o.optString("sourceTag", "自动捕获"),
+                            merchantKey = o.optString("merchantKey"),
+                            paymentTime = o.optLong("paymentTime").takeIf { it > 0 },
+                            receiptKey = o.optString("receiptKey")
                         )
                     )
                 }
@@ -347,6 +358,9 @@ class BillRepo private constructor(private val ctx: Context) {
                     .put("rawText", p.rawText)
                     .put("timestamp", p.timestamp)
                     .put("sourceTag", p.sourceTag)
+                    .put("merchantKey", p.merchantKey)
+                    .put("paymentTime", p.paymentTime)
+                    .put("receiptKey", p.receiptKey)
             )
         }
         if (!writeJson(pendingFile, arr.toString())) return false
@@ -364,7 +378,9 @@ class BillRepo private constructor(private val ctx: Context) {
         merchant: String,
         rawText: String,
         timestamp: Long = System.currentTimeMillis(),
-        sourceTag: String = "自动捕获"
+        sourceTag: String = "自动捕获",
+        receiptKey: String = "",
+        allowMerchantRule: Boolean = true
     ): PendingBill {
         val cur = loadPendingBills()
         val item = PendingBill(
@@ -374,7 +390,10 @@ class BillRepo private constructor(private val ctx: Context) {
             merchant = MerchantCleaner.clean(merchant),
             rawText = rawText.take(160),
             timestamp = timestamp,
-            sourceTag = sourceTag.ifBlank { "自动捕获" }
+            sourceTag = sourceTag.ifBlank { "自动捕获" },
+            merchantKey = if (allowMerchantRule) BillAutoPolicy.merchantFromReceipt(rawText, merchant, channel).orEmpty() else "",
+            paymentTime = BillAutoPolicy.paymentTime(rawText),
+            receiptKey = receiptKey
         )
         val next = listOf(item) + cur
         if (!savePendingLocked(next)) {
@@ -383,6 +402,25 @@ class BillRepo private constructor(private val ctx: Context) {
             _revision.update { it + 1L }
         }
         return item
+    }
+
+    @Synchronized
+    internal fun captureUnrecordedPayment(
+        channel: String,
+        amountCents: Long,
+        merchant: String,
+        rawText: String,
+        timestamp: Long,
+        sourceTag: String,
+        receiptKey: String,
+        allowMerchantRule: Boolean
+    ): PendingBill? {
+        if (receiptKey.isNotEmpty() && (
+                loadRecords().any { it.receiptKey == receiptKey } ||
+                    loadPendingBills().any { it.receiptKey == receiptKey }
+            )
+        ) return null
+        return addPendingBill(channel, amountCents, merchant, rawText, timestamp, sourceTag, receiptKey, allowMerchantRule)
     }
 
     @Synchronized
@@ -565,11 +603,12 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun addCategory(name: String, isIncome: Boolean = false, colorHex: Int? = null): BillCategory {
+    fun addCategory(name: String, isIncome: Boolean = false, colorHex: Int? = null): BillCategory? {
         val trimmed = name.trim()
-        val existing = loadCategories().firstOrNull { it.name == trimmed && it.isIncome == isIncome }
-        if (existing != null) return existing
+        if (trimmed.isEmpty()) return null
         val all = loadCategories()
+        val existing = all.firstOrNull { it.name == trimmed && it.isIncome == isIncome }
+        if (existing != null) return existing
         val pickColor = colorHex ?: COLOR_PALETTE[all.size % COLOR_PALETTE.size]
         val created = BillCategory(
             id = "cat_" + UUID.randomUUID().toString().replace("-", "").take(10),
@@ -579,8 +618,7 @@ class BillRepo private constructor(private val ctx: Context) {
             isIncome = isIncome,
             createdAt = System.currentTimeMillis()
         )
-        saveCategoriesLocked(all + created)
-        return created
+        return created.takeIf { saveCategoriesLocked(all + created) }
     }
 
     @Synchronized
@@ -619,10 +657,10 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun deleteCategory(id: String) {
+    fun deleteCategory(id: String): Boolean {
         val all = loadCategories()
         val next = all.filterNot { it.id == id }
-        if (next.size != all.size) saveCategoriesLocked(next)
+        return next.size == all.size || saveCategoriesLocked(next)
     }
 
     @Synchronized
@@ -699,6 +737,90 @@ class BillRepo private constructor(private val ctx: Context) {
     // ---------- 账单记录（多账本各自独立存副本） ----------
 
     @Synchronized
+    internal fun loadAutoRules(): List<BillAutoRule> {
+        loadRecords()
+        val ledgerIds = loadLedgers().map { it.id }.toSet()
+        val categoryIds = loadCategories().filterNot { it.isIncome }.map { it.id }.toSet()
+        return autoRules.filter { it.ledgerId in ledgerIds && it.categoryId in categoryIds }
+    }
+
+    @Synchronized
+    internal fun removeAutoRule(rule: BillAutoRule): Boolean {
+        val records = loadRecords()
+        return rule !in autoRules || saveRecordsLocked(records, rules = autoRules - rule)
+    }
+
+    @Synchronized
+    internal fun suggestCategory(bill: PendingBill, ledgerId: String): String? {
+        val categories = loadCategories().filterNot { it.isIncome }
+        val rule = autoCategoryFor(bill, ledgerId)
+        if (rule != null) return rule.name
+        val names = categories.map { it.name }.toSet()
+        val history = loadRecords().filter { it.ledgerId == ledgerId }
+        if (bill.merchantKey.isNotEmpty()) {
+            history.firstOrNull {
+                !it.autoBooked && it.type == BillRecord.TYPE_EXPENSE && it.channel == bill.channel &&
+                    it.merchantKey == bill.merchantKey && it.categoryName in names
+            }?.let { return it.categoryName }
+        }
+        recallCategoryForMerchant(bill.merchant)?.takeIf { it in names }?.let { return it }
+        return BillAutoPolicy.suggestCategory(bill, history, names)
+    }
+
+    private fun autoCategoryFor(bill: PendingBill, ledgerId: String): BillCategory? {
+        loadRecords()
+        if (bill.merchantKey.isBlank()) return null
+        val rule = autoRules.firstOrNull { it.matches(ledgerId, bill.channel, bill.merchantKey) } ?: return null
+        return loadCategories().firstOrNull { it.id == rule.categoryId && !it.isIncome }
+    }
+
+    @Synchronized
+    internal fun tryAutoBook(bill: PendingBill): Boolean {
+        val prefs = BillPrefs(ctx)
+        val ledgerId = prefs.defaultLedgerId
+        if (!prefs.autoCaptureEnabled || !prefs.autoBookEnabled || bill.receiptKey.isBlank()) return false
+        if (loadLedgers().none { it.id == ledgerId }) return false
+        val category = autoCategoryFor(bill, ledgerId) ?: return false
+        // 已有足够同商家消费记录时，金额明显异常的交易交给用户处理。
+        val history = loadRecords().asSequence().filter {
+            !it.autoBooked && it.ledgerId == ledgerId && it.channel == bill.channel &&
+                it.type == BillRecord.TYPE_EXPENSE && it.categoryName == category.name &&
+                it.merchantKey == bill.merchantKey && it.amountCents > 0
+        }.take(20).map { it.amountCents }.toList()
+        if (history.size >= 3 && (bill.amountCents < history.min() / 3.0 || bill.amountCents > history.max() * 2.0)) {
+            return false
+        }
+        return addRecordsToLedgers(
+            ledgerIds = listOf(ledgerId),
+            type = BillRecord.TYPE_EXPENSE,
+            amountCents = bill.amountCents,
+            categoryName = category.name,
+            remark = bill.merchant,
+            merchant = bill.merchant,
+            channel = bill.channel,
+            timestamp = bill.paymentTime ?: bill.timestamp,
+            rememberMerchant = false,
+            pendingId = bill.id,
+            autoBooked = true
+        ) != BillSaveResult.WRITE_FAILED
+    }
+
+    private fun recordJson(record: BillRecord): JSONObject = JSONObject()
+        .put("id", record.id)
+        .put("ledgerId", record.ledgerId)
+        .put("type", record.type)
+        .put("amountCents", record.amountCents)
+        .put("categoryName", record.categoryName)
+        .put("remark", record.remark)
+        .put("merchant", record.merchant)
+        .put("channel", record.channel)
+        .put("timestamp", record.timestamp)
+        .put("autoBooked", record.autoBooked)
+        .put("paymentTime", record.paymentTime)
+        .put("receiptKey", record.receiptKey)
+        .put("merchantKey", record.merchantKey)
+
+    @Synchronized
     fun loadRecords(): List<BillRecord> {
         recordsCache?.let { return it }
         val text = readJson(recordsFile) ?: return emptyList<BillRecord>().also { recordsCache = it }
@@ -718,11 +840,26 @@ class BillRepo private constructor(private val ctx: Context) {
                         remark = o.optString("remark", ""),
                         merchant = o.optString("merchant", ""),
                         channel = o.optString("channel", BillRecord.CHANNEL_MANUAL),
-                        timestamp = o.optLong("timestamp", 0L)
+                        timestamp = o.optLong("timestamp", 0L),
+                        autoBooked = o.optBoolean("autoBooked"),
+                        paymentTime = o.optLong("paymentTime").takeIf { it > 0 },
+                        receiptKey = o.optString("receiptKey"),
+                        merchantKey = o.optString("merchantKey")
                     )
                 )
             }
             if (root is JSONObject) {
+                root.optJSONArray("autoRules")?.let { rules ->
+                    autoRules = (0 until rules.length()).mapNotNull { index ->
+                        val rule = rules.optJSONObject(index) ?: return@mapNotNull null
+                        val ledger = rule.optString("ledgerId")
+                        val channel = rule.optString("channel")
+                        val merchant = BillAutoPolicy.merchantKey(rule.optString("merchant"), channel)
+                        val category = rule.optString("categoryId")
+                        if (ledger.isBlank() || merchant == null || category.isBlank()) null
+                        else BillAutoRule(ledger, channel, merchant, category)
+                    }
+                }
                 root.optJSONArray("confirmedPendingIds")?.let { ids ->
                     confirmedPendingIds = (0 until ids.length()).mapNotNull { index ->
                         ids.optString(index).takeIf { it.isNotBlank() }
@@ -740,32 +877,30 @@ class BillRepo private constructor(private val ctx: Context) {
 
     private fun saveRecordsLocked(
         items: List<BillRecord>,
-        pendingIds: Set<String> = confirmedPendingIds
+        pendingIds: Set<String> = confirmedPendingIds,
+        rules: List<BillAutoRule> = autoRules
     ): Boolean {
         val sorted = items.sortedByDescending { it.timestamp }
         val arr = JSONArray()
-        sorted.forEach { r ->
-            arr.put(
-                JSONObject()
-                    .put("id", r.id)
-                    .put("ledgerId", r.ledgerId)
-                    .put("type", r.type)
-                    .put("amountCents", r.amountCents)
-                    .put("categoryName", r.categoryName)
-                    .put("remark", r.remark)
-                    .put("merchant", r.merchant)
-                    .put("channel", r.channel)
-                    .put("timestamp", r.timestamp)
-            )
+        sorted.forEach { arr.put(recordJson(it)) }
+        val ruleArr = JSONArray()
+        rules.forEach { rule ->
+            ruleArr.put(JSONObject()
+                .put("ledgerId", rule.ledgerId)
+                .put("channel", rule.channel)
+                .put("merchant", rule.merchant)
+                .put("categoryId", rule.categoryId))
         }
         // 确认凭据和流水在同一次原子写入中提交，重启后也能识别已入账的暂存条目。
-        val json = if (pendingIds.isEmpty()) arr.toString() else JSONObject()
+        val json = if (pendingIds.isEmpty() && rules.isEmpty()) arr.toString() else JSONObject()
             .put("records", arr)
             .put("confirmedPendingIds", JSONArray(pendingIds))
+            .put("autoRules", ruleArr)
             .toString()
         if (!writeJson(recordsFile, json)) return false
         recordsCache = sorted
         confirmedPendingIds = pendingIds
+        autoRules = rules
         _revision.update { it + 1L }
         return true
     }
@@ -788,10 +923,13 @@ class BillRepo private constructor(private val ctx: Context) {
         timestamp: Long = System.currentTimeMillis(),
         saveCustomAsPreset: Boolean = false,
         rememberMerchant: Boolean = true,
-        pendingId: String? = null
+        pendingId: String? = null,
+        authorizeMerchant: Boolean = false,
+        autoBooked: Boolean = false
     ): BillSaveResult {
         val pending = if (pendingId == null) emptyList() else loadPendingBills()
-        if (pendingId != null && pending.none { it.id == pendingId }) {
+        val pendingPayment = pending.firstOrNull { it.id == pendingId }
+        if (pendingId != null && pendingPayment == null) {
             return BillSaveResult.ALREADY_RESOLVED
         }
         val cleanCat = categoryName.trim().ifEmpty { if (type == BillRecord.TYPE_INCOME) "其他收入" else "其他" }
@@ -811,18 +949,33 @@ class BillRepo private constructor(private val ctx: Context) {
                 remark = cleanRemark,
                 merchant = cleanMerchant,
                 channel = channel,
-                timestamp = timestamp
+                timestamp = timestamp,
+                autoBooked = autoBooked,
+                paymentTime = pendingPayment?.paymentTime,
+                receiptKey = pendingPayment?.receiptKey.orEmpty(),
+                merchantKey = pendingPayment?.takeIf { it.channel == channel }?.merchantKey.orEmpty()
             )
         }
         val all = loadRecords()
         val pendingIds = if (pendingId == null) confirmedPendingIds else confirmedPendingIds + pendingId
-        if (!saveRecordsLocked(all + created, pendingIds)) return BillSaveResult.WRITE_FAILED
+        var rules = autoRules
+        if (authorizeMerchant && !autoBooked && !isIncome &&
+            pendingPayment != null && pendingPayment.channel == channel && pendingPayment.merchantKey.isNotBlank() &&
+            ledgerIds.size == 1 && ledgerIds.single() in validLedgers
+        ) {
+            val category = loadCategories().firstOrNull { it.name == cleanCat && !it.isIncome }
+            if (category != null) {
+                val rule = BillAutoRule(ledgerIds.single(), channel, pendingPayment.merchantKey, category.id)
+                rules = rules.filterNot { it.matches(rule.ledgerId, rule.channel, rule.merchant) } + rule
+            }
+        }
+        if (!saveRecordsLocked(all + created, pendingIds, rules)) return BillSaveResult.WRITE_FAILED
         if (pendingId != null) {
             savePendingLocked(pending.filterNot { it.id == pendingId })
             BillCaptureDispatcher.onPendingResolved(ctx, pendingId)
         }
         if (saveCustomAsPreset) addCategory(cleanCat, isIncome = isIncome)
-        incrementCategoryUseLocked(cleanCat, isIncome = isIncome)
+        if (!autoBooked) incrementCategoryUseLocked(cleanCat, isIncome = isIncome)
         if (rememberMerchant && !isIncome && cleanMerchant.isNotEmpty()) {
             rememberMerchant(cleanMerchant, cleanCat)
         }
@@ -906,20 +1059,7 @@ class BillRepo private constructor(private val ctx: Context) {
         root.put("categories", cArr)
 
         val rArr = JSONArray()
-        loadRecords().forEach { r ->
-            rArr.put(
-                JSONObject()
-                    .put("id", r.id)
-                    .put("ledgerId", r.ledgerId)
-                    .put("type", r.type)
-                    .put("amountCents", r.amountCents)
-                    .put("categoryName", r.categoryName)
-                    .put("remark", r.remark)
-                    .put("merchant", r.merchant)
-                    .put("channel", r.channel)
-                    .put("timestamp", r.timestamp)
-            )
-        }
+        loadRecords().forEach { rArr.put(recordJson(it)) }
         root.put("records", rArr)
 
         val mObj = JSONObject()
@@ -1015,7 +1155,11 @@ class BillRepo private constructor(private val ctx: Context) {
                                 remark = o.optString("remark", ""),
                                 merchant = o.optString("merchant", ""),
                                 channel = o.optString("channel", BillRecord.CHANNEL_MANUAL),
-                                timestamp = o.optLong("timestamp", 0L)
+                                timestamp = o.optLong("timestamp", 0L),
+                                autoBooked = o.optBoolean("autoBooked"),
+                                paymentTime = o.optLong("paymentTime").takeIf { it > 0 },
+                                receiptKey = o.optString("receiptKey"),
+                                merchantKey = o.optString("merchantKey")
                             )
                         )
                         existingIds.add(id)
@@ -1109,6 +1253,10 @@ class BillPrefs(ctx: Context) {
         get() = sp.getBoolean("autoCaptureEnabled", true)
         set(v) { sp.edit().putBoolean("autoCaptureEnabled", v).apply() }
 
+    var autoBookEnabled: Boolean
+        get() = sp.getBoolean("autoBookEnabled", false)
+        set(v) { sp.edit().putBoolean("autoBookEnabled", v).apply() }
+
     /** 无障碍精准识别开关（微信/支付宝好友转账必开；用户开启系统无障碍服务后默认生效） */
     var a11yEnabled: Boolean
         get() = sp.getBoolean("a11yEnabled", true)
@@ -1124,7 +1272,7 @@ class BillPrefs(ctx: Context) {
         get() = sp.getBoolean("defaultSaveCustomPreset", true)
         set(v) { sp.edit().putBoolean("defaultSaveCustomPreset", v).apply() }
 
-    /** 模式 A 悬浮确认卡自动兜底倒计时秒数（0=关闭自动入账，默认 8 秒） */
+    /** 悬浮确认窗暂存倒计时（0 为关闭，默认 8 秒） */
     var autoConfirmSeconds: Int
         get() = sp.getInt("autoConfirmSeconds", 8).coerceIn(0, 30)
         set(v) { sp.edit().putInt("autoConfirmSeconds", v.coerceIn(0, 30)).apply() }
@@ -1168,11 +1316,6 @@ class BillPrefs(ctx: Context) {
         get() = sp.getBoolean("listenBankSms", false)
         set(v) { sp.edit().putBoolean("listenBankSms", v).apply() }
 
-    /** 模式 A 浮窗倒计时结束动作："pending"（默认暂存主界面）| "auto_save"（按预选分类自动入账） */
-    var timeoutAction: String
-        get() = sp.getString("timeoutAction", TIMEOUT_PENDING) ?: TIMEOUT_PENDING
-        set(v) { sp.edit().putString("timeoutAction", v).apply() }
-
     /** 澎湃 OS 后台拦截大抽屉时，0.65 秒内弹出系统级悬浮提示条兜底（默认开启） */
     var overlayBannerFallback: Boolean
         get() = sp.getBoolean("overlayBannerFallback", true)
@@ -1183,13 +1326,18 @@ class BillPrefs(ctx: Context) {
         get() = sp.getBoolean("screenshotOcrEnabled", true)
         set(v) { sp.edit().putBoolean("screenshotOcrEnabled", v).apply() }
 
+    val autoScreenshotEnabled: Boolean get() = autoCaptureEnabled && screenshotOcrEnabled
+
+    fun allowsAccessibilityCapture(pkg: String): Boolean =
+        autoCaptureEnabled && a11yEnabled && when (pkg) {
+            BillTextParser.PKG_WECHAT -> listenWechat
+            BillTextParser.PKG_ALIPAY, BillTextParser.PKG_TAOBAO -> listenAlipay
+            else -> false
+        }
+
     /** Android 11+ 无障碍遇到微信自绘转账页读不到文字时，自动内存级本地 OCR 补全（不保存图片、不碰聊天页） */
     var a11yOcrAssist: Boolean
         get() = sp.getBoolean("a11yOcrAssist", true)
         set(v) { sp.edit().putBoolean("a11yOcrAssist", v).apply() }
 
-    companion object {
-        const val TIMEOUT_PENDING = "pending"
-        const val TIMEOUT_AUTO_SAVE = "auto_save"
-    }
 }

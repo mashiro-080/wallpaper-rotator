@@ -89,6 +89,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.text.Normalizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +98,7 @@ import kotlinx.coroutines.withContext
 /** 微信 / 支付宝 / 可选短信与银行卡支出文案解析器（全面支持免密/自动扣费/折叠通知） */
 object BillTextParser {
 
+    const val PKG_TAOBAO = "com.taobao.taobao"
     const val PKG_WECHAT = "com.tencent.mm"
     const val PKG_ALIPAY = "com.eg.android.AlipayGphone"
 
@@ -163,6 +165,45 @@ object BillTextParser {
         "转出", "转账", "消费人民币", "支出人民币"
     )
 
+    private val weChatPaymentSender = Regex(
+        "^\\s*(?:[\\[【]\\d+条[\\]】]\\s*)?(?:微信支付(?:分|通知|凭证)?|服务通知|支付凭证|扣[款费]凭证)\\s*(?:[：:｜|·]|$)"
+    )
+    private val automaticDebitHint = Regex(
+        "免密|自动(?:扣[款费]|续费|支付|付款)|代扣|先(?:用|享|乘)后付|" +
+            "已(?:成功)?扣[款费除]|扣[款费除](?:凭证|通知|提醒|成功|完成|失败|金额)|续费(?:成功|完成)"
+    )
+    private const val DEBIT_ACTION = "(?:扣款|扣费|扣除|代扣|续费|支付|付款|交易)"
+    private val completedDebit = Regex(
+        "$DEBIT_ACTION(?:已)?(?:成功|完成)|(?:已(?:经)?(?:成功)?|成功)\\s*(?:自动|免密)?$DEBIT_ACTION|" +
+            "已(?:从|通过|使用|为你)[^,。;\\n]{0,24}$DEBIT_ACTION"
+    )
+    private val debitReceipt = Regex("(?:^|[\n:|·])\\s*(?:扣[款费]|代扣)凭证(?=[:,\\s]|$)")
+    private val debitNotice = Regex("(?:^|[\n:|·])\\s*扣[款费]通知(?=[:,\\s]|$)")
+    private val discountRedPacket = Regex("红包(?:抵扣|优惠|券)|(?:优惠|抵扣)红包")
+    private val nonDebitNotice = Regex(
+        "退款(?:成功|通知|到账|金额)|已退款|已退[回还]|退款中|到账通知|已到账|收到(?:转账|付款)|" +
+            "收款成功|收款金额|收款通知|入账金额|入账通知|(?:充值|提现)成功|(?:花呗|信用卡)还款|" +
+            "$DEBIT_ACTION(?:未成功|失败|异常|中|已取消|已撤销)|(?:未成功|未|待|正在|立即|确认|请)$DEBIT_ACTION|" +
+            "已(?:取消|撤销)|验证码|预授权|预扣|(?:即将|将于|预计|计划|到期后|次日|确认收货后)[^。;\\n]{0,30}$DEBIT_ACTION|" +
+            "(?:签约|开通|授权|解约|关闭|解除|取消)(?:免密|自动扣[款费]|自动续费)|" +
+            "(?:免密|自动扣[款费]|自动续费)[^。;\\n]{0,12}(?:签约|解约|授权|开通|关闭)(?:成功|完成|通知|提醒)|" +
+            "(?:签约|解约|免密开通|授权|解授权)(?:成功|完成|通知|提醒)"
+    )
+    private const val NOTIFICATION_MONEY = "([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)(?![0-9.]|,[0-9])"
+    private const val DEBIT_VALUE = "[-−]?[ \\t]*(?:[¥￥]|人民币|CNY)?[ \\t]*[-−]?[ \\t]*$NOTIFICATION_MONEY"
+    private const val LABEL_DEBIT_VALUE = "\\s*[:=为]?\\s*$DEBIT_VALUE"
+    private val automaticDebitTag = Regex("自动(?:扣[款费]|续费)|代扣|扣[款费]凭证")
+    private val debitAmountLabels = listOf(
+        Regex("(?:实际(?:扣[款费]|支付|付款)(?:金额)?|实(?:扣|付)(?:金额)?)$LABEL_DEBIT_VALUE"),
+        Regex("(?:扣[款费]|代扣|扣除|续费)金额$LABEL_DEBIT_VALUE"),
+        Regex("(?:本次金额|(?:支付|付款|交易|消费|支出)金额)$LABEL_DEBIT_VALUE"),
+        Regex("(?:${completedDebit.pattern})[ \\t]*[:=为]?[ \\t]*$DEBIT_VALUE")
+    )
+    private val debitCurrency = Regex("[¥￥]\\s*[-−]?\\s*$NOTIFICATION_MONEY|(?<![+0-9.])$NOTIFICATION_MONEY\\s*元")
+    private const val FUTURE_AMOUNT = "(?:下次|下一次|下期|预计|预估)"
+    private val futureDebitLabel = Regex("$FUTURE_AMOUNT[^0-9,。;\n¥￥]{0,8}$")
+    private val otherAmountLabel = Regex("(?:余额(?!宝)|结额|限额|额度|优惠|减免|立减|原价|应付|待支付|$FUTURE_AMOUNT)[^0-9,。;¥￥]{0,12}$")
+
     private val amountPatterns = listOf(
         Regex("[¥￥]\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)"),
         Regex("(?:扣费金额|消费金额|交易金额|支出金额|实付金额|付款金额|转账金额|扣费|扣除|代扣|续费|实付|支出|已支付|支付|付款|消费|扣款|已转账|转账|转出|转给|金额|人民币|RMB)[：:为]?\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)\\s*元?"),
@@ -170,7 +211,7 @@ object BillTextParser {
     )
 
     private val merchantPatterns = listOf(
-        Regex("(?:扣费项目|扣费服务|扣费商品|服务名称|商品名称|商户名称|商户|收款方|收款人|商家)[：:]\\s*([^，,。\\n]{1,30})"),
+        Regex("(?:扣[费款](?:项目|服务|商品)|服务名称|商品名称|商户名称|商户|收款方|收款人|商家)[：:]\\s*([^，,。\\n]{1,30})"),
         Regex("待([^，,。\\s]{1,20}?)确认收款"),
         Regex("转给\\s*([^，,。\\s¥￥0-9]{1,20})"),
         Regex("向\\s*([^，,。\\s¥￥0-9][^，,。¥￥]{1,26}?)\\s*(?:付款|支付|转账|扣费)"),
@@ -186,7 +227,9 @@ object BillTextParser {
         lines: List<String> = emptyList(),
         subText: String = "",
         ticker: String = "",
-        prefs: BillPrefs? = null
+        prefs: BillPrefs? = null,
+        expandedTitle: String = "",
+        expandedText: String = ""
     ): ParsedExpense? {
         val channel = if (prefs != null) {
             resolveChannel(pkg, prefs) ?: return null
@@ -198,44 +241,62 @@ object BillTextParser {
             }
         }
 
-        // 优先逐行扫描折叠通知（微信 InboxStyle 多条消息合并成“2条新消息”时，最新一条在 lines 末尾）
-        if (lines.isNotEmpty()) {
-            for (line in lines.asReversed()) {
-                val res = parseSingleText(channel, title, line, subText)
-                if (res != null) return res
-            }
+        val headings = listOf(title, expandedTitle).filter(String::isNotBlank).distinct().joinToString("\n")
+        // InboxStyle 的各行属于不同消息，逐条判断，不能拿其他消息的金额补齐。
+        for (line in lines.asReversed()) {
+            parseSingleText(channel, headings, line, subText, includeSubText = false)?.let { return it }
         }
-        // 主正文
-        parseSingleText(channel, title, text, subText)?.let { return it }
-        // 副文本 / ticker 兜底
-        if (subText.isNotBlank()) parseSingleText(channel, title, "$text $subText", subText)?.let { return it }
-        if (ticker.isNotBlank()) parseSingleText(channel, title, ticker, subText)?.let { return it }
-        return null
+        // BigTextStyle 的折叠、展开正文和副文本描述的是同一条通知。
+        val body = listOf(expandedText, text).filter(String::isNotBlank).distinct().joinToString("\n")
+        return parseSingleText(channel, headings, body, subText, ticker = ticker)
     }
 
-    private fun parseSingleText(channel: String, title: String, body: String, subText: String): ParsedExpense? {
-        val combined = "$title $body".trim()
-        if (combined.isEmpty()) return null
+    internal fun isWeChatPaymentNotification(title: String, body: String, subText: String): Boolean =
+        title.lineSequence().any(weChatPaymentSender::containsMatchIn) ||
+            subText.lineSequence().any(weChatPaymentSender::containsMatchIn) ||
+            body.lineSequence().any(weChatPaymentSender::containsMatchIn)
 
-        // 微信通道：只处理与支付/转账/扣费/服务通知相关文案，避免普通好友聊天里提“¥20”误触发
+    private fun parseSingleText(
+        channel: String,
+        title: String,
+        body: String,
+        subText: String,
+        includeSubText: Boolean = true,
+        ticker: String = ""
+    ): ParsedExpense? {
+        val combined = "$title $body".trim()
+
         if (channel == BillRecord.CHANNEL_WECHAT) {
-            if (combined.contains("红包")) {
-                val cents = WeChatRedPacket.parseNotification(title, body, subText) ?: return null
+            if (!isWeChatPaymentNotification(title, "$body\n$ticker", subText)) return null
+            if (discountRedPacket.replace(combined, "").contains("红包")) {
+                val cents = title.lineSequence().firstNotNullOfOrNull { WeChatRedPacket.parseNotification(it, body, subText) }
+                    ?: WeChatRedPacket.parseNotification("", body, subText)
+                    ?: return null
                 return ParsedExpense(channel, cents, WeChatRedPacket.LABEL, WeChatRedPacket.LABEL)
             }
-            val isWeChatPay = title.contains("微信支付") || body.contains("微信支付") ||
-                title.contains("服务通知") || body.contains("服务通知") ||
-                body.contains("支付凭证") || body.contains("扣费凭证") ||
-                body.contains("自动扣费") || body.contains("免密") ||
-                body.contains("自动续费") || body.contains("扣费成功") ||
-                body.contains("已扣费") || body.contains("已支付") ||
-                body.contains("付款成功") || body.contains("代扣") ||
-                body.contains("已转账") || body.contains("转账成功") ||
-                body.contains("已转出")
-            if (!isWeChatPay) return null
         }
 
-        if (ignoreKeywords.any { combined.contains(it) }) return null
+        val fullBody = if (includeSubText && subText.isNotBlank()) "$body\n$subText" else body
+        if (channel != BillRecord.CHANNEL_BANK) {
+            val debitBody = if (ticker.isNotBlank() && ticker != body) "$fullBody\n$ticker" else fullBody
+            val debitText = if (includeSubText) "$title\n$debitBody" else debitBody
+            val normalized = Normalizer.normalize(debitText, Normalizer.Form.NFKC)
+            if (automaticDebitHint.containsMatchIn(normalized)) {
+                return parseAutomaticDebit(channel, title, debitBody, normalized)
+            }
+            if (channel == BillRecord.CHANNEL_ALIPAY && completedDebit.containsMatchIn(normalized) &&
+                (normalized.contains("收款方") || normalized.contains("收款商户") || normalized.contains("淘宝"))) {
+                return parseAutomaticDebit(channel, title, debitBody, normalized)?.copy(sourceTag = "支付捕获")
+            }
+        }
+
+        parseRegularExpense(channel, title, body, combined)?.let { return it }
+        if (fullBody != body) parseRegularExpense(channel, title, fullBody, "$title $fullBody")?.let { return it }
+        return ticker.takeIf(String::isNotBlank)?.let { parseSingleText(channel, title, it, subText) }
+    }
+
+    private fun parseRegularExpense(channel: String, title: String, body: String, combined: String): ParsedExpense? {
+        if (ignoreKeywords.any(combined::contains)) return null
         if (channel == BillRecord.CHANNEL_BANK) {
             if (bankStrictKeywords.none { combined.contains(it) }) return null
         } else {
@@ -252,6 +313,35 @@ object BillTextParser {
             else -> "支付捕获"
         }
         return ParsedExpense(channel = channel, amountCents = cents, merchant = merchant, sourceTag = sourceTag)
+    }
+
+    private fun parseAutomaticDebit(channel: String, title: String, body: String, text: String): ParsedExpense? {
+        if (nonDebitNotice.containsMatchIn(text)) return null
+        val completed = completedDebit.containsMatchIn(text)
+        val receipt = debitReceipt.containsMatchIn(text)
+        if (!completed && (text.contains("余额不足") || !receipt && !debitNotice.containsMatchIn(text))) return null
+
+        // 优先取实际扣款字段，再用单一的带币种金额兜底，避免把余额、额度或原价记成支出。
+        var labelled: Long? = null
+        for (label in debitAmountLabels) {
+            val amounts = label.findAll(text).filterNot { match ->
+                val prefix = text.substring(maxOf(0, match.range.first - 16), match.range.first)
+                futureDebitLabel.containsMatchIn(prefix)
+            }.map { BillMoney.parseToCents(it.groupValues[1]) }.toSet()
+            if (amounts.isNotEmpty()) {
+                // 已有实付字段时，零元或相互矛盾的金额不能回退到订单原价。
+                labelled = amounts.singleOrNull() ?: return null
+                break
+            }
+        }
+        val cents = labelled ?: debitCurrency.findAll(text).mapNotNull { match ->
+            val prefix = text.substring(maxOf(0, match.range.first - 24), match.range.first)
+            if (otherAmountLabel.containsMatchIn(prefix) || prefix.trimEnd().endsWith('+')) null
+            else BillMoney.parseToCents(match.groupValues[1].ifEmpty { match.groupValues[2] })
+        }.distinct().singleOrNull()?.takeIf { completed || receipt } ?: return null
+
+        val sourceTag = if (text.contains("免密") && !automaticDebitTag.containsMatchIn(text)) "免密支付" else "自动扣费"
+        return ParsedExpense(channel, cents, extractMerchant(title, body), sourceTag)
     }
 
     fun extractAmountCents(text: String): Long? {
@@ -280,7 +370,7 @@ object BillTextParser {
             !cleanTitle.contains("服务通知") &&
             !cleanTitle.contains("支付助手") &&
             !cleanTitle.contains("交易提醒") &&
-            !cleanTitle.contains("扣费") &&
+            !automaticDebitHint.containsMatchIn(cleanTitle) &&
             !cleanTitle.contains("短信") &&
             !cleanTitle.contains("信息")
         ) {
@@ -704,11 +794,13 @@ object BillCaptureDispatcher {
         sourceTag: String = "支付捕获",
         forcePopup: Boolean = false,
         detailKey: String = "",
-        notificationId: String? = null
+        notificationId: String? = null,
+        notificationTime: Long? = null
     ) {
         val app = ctx.applicationContext
-        val repo = BillRepo.get(app)
         val prefs = BillPrefs(app)
+        if (!forcePopup && !prefs.autoCaptureEnabled) return
+        val repo = BillRepo.get(app)
         if (!forcePopup && !BillDeduplicator.shouldAccept(channel, amountCents, detailKey, notificationId)) {
             repo.appendCaptureLog(
                 BillCaptureLogEntry(
@@ -721,19 +813,30 @@ object BillCaptureDispatcher {
 
         // 第 0 毫秒先写入「待确认支出」暂存池，确保任何拦截/关闭/超时都绝不丢账
         val now = System.currentTimeMillis()
-        val pending = repo.addPendingBill(
+        val receiptKey = if (forcePopup) "" else BillAutoPolicy.receiptKey(channel, detailKey, notificationId)
+        val pending = repo.captureUnrecordedPayment(
             channel = channel,
             amountCents = amountCents,
             merchant = merchant,
             rawText = rawText,
             timestamp = now,
-            sourceTag = sourceTag
+            sourceTag = sourceTag,
+            receiptKey = receiptKey,
+            allowMerchantRule = !forcePopup
         )
 
         // 跨渠道实时同步：无论由通知、无障碍还是截屏触发，立即通知无障碍服务锁定当前支付结果页，
         // 防止用户在确认抽屉里选分类超过 5 秒后退回微信「支付成功页」时被无障碍二次复扫再弹一次！
         if (!forcePopup) {
             BillAccessibilityService.notifyExternalPaymentCaptured(channel, amountCents, detailKey)
+        }
+        if (pending == null) return
+        if (!forcePopup && prefs.autoBookEnabled && pending.receiptKey.isNotEmpty() &&
+            BillAutoPolicy.eligibleToAutoBook(source, rawText, amountCents, pending.paymentTime ?: notificationTime, now) &&
+            repo.tryAutoBook(pending)
+        ) {
+            repo.appendCaptureLog(BillCaptureLogEntry(now, source, channel, "", amountCents, merchant, "规则匹配，已自动记账"))
+            return
         }
 
         val intent = buildConfirmIntent(
@@ -973,7 +1076,7 @@ class BillNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        runCatching { BillScreenshotObserver.ensureRegistered(applicationContext) }
+        runCatching { BillScreenshotObserver.syncRegistration(applicationContext) }
     }
 
     override fun onListenerDisconnected() {
@@ -995,50 +1098,50 @@ class BillNotificationListener : NotificationListenerService() {
 
         val resolvedChannel = BillTextParser.resolveChannel(pkg, prefs) ?: return
 
-        val extras = sbn.notification?.extras ?: return
+        val notification = sbn.notification ?: return
+        val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
-        val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
-        val text = bigText.ifBlank { normalText }
+        val expandedTitle = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString().orEmpty()
+        val expandedText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-        val ticker = sbn.notification?.tickerText?.toString().orEmpty()
+        val ticker = notification.tickerText?.toString().orEmpty()
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
             ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
             .orEmpty()
 
-        // 严格隐私隔离：微信通道仅允许「微信支付 / 服务通知」等支付系统通知进入解析与日志，绝不读取或记录好友/群聊消息！
-        if (pkg == BillTextParser.PKG_WECHAT) {
-            val isSystemPaySender = title.contains("微信支付") ||
-                title.contains("服务通知") ||
-                subText.contains("微信支付") ||
-                subText.contains("服务通知") ||
-                text.contains("微信支付") ||
-                text.contains("支付凭证") ||
-                text.contains("扣费凭证") ||
-                textLines.any { it.contains("微信支付") || it.contains("支付凭证") || it.contains("扣费凭证") }
-            if (!isSystemPaySender) return
+        val headings = "$title\n$expandedTitle"
+        fun isPaymentText(body: String): Boolean = pkg != BillTextParser.PKG_WECHAT ||
+            BillTextParser.isWeChatPaymentNotification(headings, body, subText)
+
+        // 折叠通知可能混入聊天，只将付款行传入解析和诊断日志。
+        val payLines = textLines.filter(::isPaymentText)
+        val payText = isPaymentText("$expandedText\n$text")
+        val payTicker = ticker.takeIf { it.isNotBlank() && isPaymentText(it) }.orEmpty()
+        if (!payText && payLines.isEmpty() && payTicker.isEmpty()) return
+
+        val raw = if (payText) {
+            listOf(title, expandedTitle, expandedText, text, subText, payLines.lastOrNull().orEmpty(), payTicker)
+                .filter(String::isNotBlank).distinct().joinToString(" | ")
+        } else {
+            payLines.lastOrNull() ?: payTicker
         }
 
-        val raw = buildString {
-            append(title)
-            if (text.isNotBlank()) append(" | ").append(text)
-            if (textLines.isNotEmpty()) append(" | lines=").append(textLines.last())
-            else if (subText.isNotBlank()) append(" | ").append(subText)
-        }.trim()
-
         // 拦截微信折叠组刷新导致的旧通知重复投递，杜绝一笔消费连弹多个弹窗
-        val notifWhen = sbn.notification?.`when`?.takeIf { it > 0L } ?: sbn.postTime
+        val notifWhen = notification.`when`.takeIf { it > 0L } ?: sbn.postTime
         val notificationId = "${sbn.key}|$notifWhen"
         if (isDuplicateNotification(notificationId, raw)) return
 
         val parsed = BillTextParser.parseNotification(
             pkg = pkg,
             title = title,
-            text = text,
-            lines = textLines,
+            text = text.takeIf { payText }.orEmpty(),
+            lines = payLines,
             subText = subText,
-            ticker = ticker,
-            prefs = prefs
+            ticker = payTicker,
+            prefs = prefs,
+            expandedTitle = expandedTitle,
+            expandedText = expandedText.takeIf { payText }.orEmpty()
         )
         if (parsed == null) {
             val hasMoneyHint = raw.contains("支付") || raw.contains("付款") || raw.contains("支出") ||
@@ -1065,7 +1168,9 @@ class BillNotificationListener : NotificationListenerService() {
             merchant = parsed.merchant,
             rawText = raw,
             sourceTag = parsed.sourceTag,
-            notificationId = notificationId
+            detailKey = BillOcrEngine.resultDetailKey(raw),
+            notificationId = notificationId,
+            notificationTime = notification.`when`.takeIf { it > 0L }
         )
     }
 }
@@ -1099,7 +1204,7 @@ class BillAccessibilityService : AccessibilityService() {
         fun notifyExternalPaymentCaptured(channel: String, amountCents: Long, detailKey: String) {
             val now = System.currentTimeMillis()
             resultGuard.remember(channel, amountCents, detailKey)
-            liveInstanceRef?.get()?.onExternalPaymentCaptured(now)
+            liveInstanceRef?.get()?.onExternalPaymentCaptured(now, channel)
         }
 
         fun setConfirmSheetVisible(visible: Boolean) {
@@ -1113,7 +1218,8 @@ class BillAccessibilityService : AccessibilityService() {
         fun isPaymentAppCurrentlyForeground(): Boolean {
             val svc = liveInstanceRef?.get() ?: return false
             val pkg = svc.activePackage()
-            return pkg == BillTextParser.PKG_WECHAT || pkg == BillTextParser.PKG_ALIPAY
+            return pkg == BillTextParser.PKG_WECHAT || pkg == BillTextParser.PKG_ALIPAY ||
+                (pkg == BillTextParser.PKG_TAOBAO && SystemClock.elapsedRealtime() < svc.taobaoForegroundUntil)
         }
     }
 
@@ -1139,6 +1245,10 @@ class BillAccessibilityService : AccessibilityService() {
     private var secureWatchShortCls = ""
     private var currentRetryGen = 0L
     private val redPacketSession = RedPacketSendSession()
+    private var taobaoCheckoutUntil = 0L
+    private var taobaoForegroundUntil = 0L
+    private var taobaoAlipay = false
+    private var taobaoScan: Runnable? = null
     private var currentWindowId = -1
     @Volatile
     private var currentPkg = ""
@@ -1172,13 +1282,15 @@ class BillAccessibilityService : AccessibilityService() {
         } else {
             false
         }
-        cachedPrefs.a11yEnabled = true
         BillOverlayBanner.attachAccessibilityService(this)
         // 后台预热 ML Kit 中文 OCR 模型，避免首次微信转账冷启动卡顿
-        BillOcrEngine.warmUpAsync()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedPrefs.autoCaptureEnabled &&
+            cachedPrefs.a11yEnabled && cachedPrefs.a11yOcrAssist
+        ) BillOcrEngine.warmUpAsync()
     }
 
     override fun onDestroy() {
+        taobaoScan?.let(mainHandler::removeCallbacks)
         cancelScheduledScans()
         stopSecurePayWatcher(logIfAllBlack = false)
         redPacketSession.clear()
@@ -1191,9 +1303,14 @@ class BillAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    private fun onExternalPaymentCaptured(now: Long) {
+    private fun onExternalPaymentCaptured(now: Long, channel: String) {
         lastDispatchedAt = now
         mainHandler.post {
+            val elapsed = SystemClock.elapsedRealtime()
+            if (channel == BillRecord.CHANNEL_ALIPAY && elapsed < taobaoCheckoutUntil) {
+                taobaoForegroundUntil = elapsed + 5_000L
+                taobaoCheckoutUntil = 0L
+            }
             cancelScheduledScans()
             stopSecurePayWatcher(logIfAllBlack = false)
         }
@@ -1264,7 +1381,7 @@ class BillAccessibilityService : AccessibilityService() {
     private fun runSecureWatchTick(app: Context) {
         val prefs = cachedPrefs
         val targetPkg = secureWatchTargetPkg
-        if (targetPkg.isEmpty() || !prefs.autoCaptureEnabled || !prefs.a11yEnabled || !prefs.a11yOcrAssist) {
+        if (targetPkg.isEmpty() || !prefs.allowsAccessibilityCapture(targetPkg) || !prefs.a11yOcrAssist) {
             stopSecurePayWatcher(logIfAllBlack = false)
             return
         }
@@ -1393,7 +1510,8 @@ class BillAccessibilityService : AccessibilityService() {
         fromSecureWatcher: Boolean = false
     ) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        if (!canScanPaymentScreen(expectedPkg)) return
+        fun canUseOcr() = cachedPrefs.a11yOcrAssist && canScanPaymentScreen(expectedPkg)
+        if (!canUseOcr()) return
         val capturedClass = currentActivityClass
         val redAttempt = if (expectedPkg == BillTextParser.PKG_WECHAT) redPacketSession.current(SystemClock.uptimeMillis()) else null
         val now = System.currentTimeMillis()
@@ -1409,7 +1527,7 @@ class BillAccessibilityService : AccessibilityService() {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val hwBuf = screenshot.hardwareBuffer
                         try {
-                            if (!canScanPaymentScreen(expectedPkg) || currentActivityClass != capturedClass) return
+                            if (!canUseOcr() || currentActivityClass != capturedClass) return
                             if (isConfirmSheetVisible || isCaptureCoolingDown(expectedPkg)) return
                             hasScreenshotCapability = true
                             val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, screenshot.colorSpace) ?: return
@@ -1420,7 +1538,7 @@ class BillAccessibilityService : AccessibilityService() {
                             } ?: return
                             try {
                                 val ocrRaw = BillOcrEngine.recognizeBitmapFastSync(softBmp, maxDim = 960)
-                                if (!canScanPaymentScreen(expectedPkg) || currentActivityClass != capturedClass) return
+                                if (!canUseOcr() || currentActivityClass != capturedClass) return
                                 if (expectedPkg == BillTextParser.PKG_WECHAT &&
                                     redPacketSession.current(SystemClock.uptimeMillis())?.id != redAttempt?.id
                                 ) return
@@ -1442,7 +1560,7 @@ class BillAccessibilityService : AccessibilityService() {
                                 if (redAttempt != null) {
                                     val lines = nonBlankOcr.lines().map(String::trim).filter(String::isNotEmpty)
                                     mainHandler.post {
-                                        if (canScanPaymentScreen(expectedPkg) && currentActivityClass == capturedClass &&
+                                        if (canUseOcr() && currentActivityClass == capturedClass &&
                                             redPacketSession.current(SystemClock.uptimeMillis())?.id == redAttempt.id
                                         ) {
                                             observeRedPacketScreen(app, lines, WeChatRedPacket.isSendActivity(shortCls), source = "无障碍OCR")
@@ -1480,7 +1598,7 @@ class BillAccessibilityService : AccessibilityService() {
                                     return
                                 }
                                 // 若同一张支付结果页刚刚已经弹出并处理过该金额（用户关掉抽屉回到结果页），绝不再二次弹窗！
-                                if (isResultSuppressed(parsed.channel, parsed.amountCents, parsed.detailKey)) {
+                                if (isResultSuppressed(ch, parsed.amountCents, parsed.detailKey)) {
                                     mainHandler.post {
                                         cancelScheduledScans()
                                         stopSecurePayWatcher(logIfAllBlack = false)
@@ -1495,7 +1613,7 @@ class BillAccessibilityService : AccessibilityService() {
                                 BillCaptureDispatcher.dispatch(
                                     ctx = app,
                                     source = "无障碍OCR",
-                                    channel = parsed.channel,
+                                    channel = ch,
                                     amountCents = parsed.amountCents,
                                     merchant = parsed.merchant,
                                     rawText = "[$shortCls] ${parsed.rawSnippet}".take(120),
@@ -1542,10 +1660,76 @@ class BillAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun handleTaobaoPayment(event: AccessibilityEvent) {
+        val pkg = BillTextParser.PKG_TAOBAO
+        if (!cachedPrefs.allowsAccessibilityCapture(pkg)) {
+            taobaoCheckoutUntil = 0L
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            val labels = event.text.map(CharSequence::toString) + event.contentDescription?.toString().orEmpty()
+            val clickLabels = if (labels.any(String::isNotBlank)) labels else {
+                val node = event.source ?: return
+                try {
+                    listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
+                } finally {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                    }
+                }
+            }
+            val action = clickLabels.firstOrNull { PaymentReceipts.checkoutClick.matches(it.trim()) }
+            if (action != null) {
+                taobaoCheckoutUntil = now + 120_000L
+                taobaoAlipay = action.contains("支付宝") || collectPackageTexts(pkg, event.windowId)
+                    .any { it.trim() in setOf("付款方式：支付宝", "支付方式：支付宝", "支付宝（已选中）") }
+                resultGuard.beginPayment(BillRecord.CHANNEL_ALIPAY)
+            } else if (clickLabels.any { it == "取消支付" || it == "放弃付款" }) {
+                taobaoCheckoutUntil = 0L
+            }
+            return
+        }
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+        // 淘宝内嵌的支付宝收银台可能没有可读的提交按钮。
+        val cls = event.className?.toString().orEmpty()
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            (cls.contains("MspContainer") || cls.contains("Alipay") && cls.contains("Cashier"))) {
+            taobaoCheckoutUntil = now + 120_000L
+            taobaoAlipay = true
+        }
+        if (now >= taobaoCheckoutUntil || taobaoScan != null) return
+        taobaoScan = Runnable {
+            taobaoScan = null
+            if (SystemClock.elapsedRealtime() >= taobaoCheckoutUntil || !cachedPrefs.allowsAccessibilityCapture(pkg)) return@Runnable
+            val lines = collectPackageTexts(pkg)
+            if (lines.isEmpty()) return@Runnable
+            if (lines.any { it == "支付宝收银台" || it == "支付宝收款台" } &&
+                lines.any { it == "确认付款" || it == "立即付款" }) taobaoAlipay = true
+            val receipt = PaymentReceipts.taobao(PaymentReceipts.lines(lines.joinToString("\n")), taobaoAlipay) ?: return@Runnable
+            taobaoCheckoutUntil = 0L
+            taobaoForegroundUntil = SystemClock.elapsedRealtime() + 5_000L
+            if (!isResultSuppressed(receipt.channel, receipt.amountCents, receipt.detailKey)) {
+                BillCaptureDispatcher.dispatch(applicationContext, "无障碍", receipt.channel, receipt.amountCents,
+                    receipt.merchant, receipt.rawSnippet, receipt.sourceTag, detailKey = receipt.detailKey)
+            }
+        }.also { mainHandler.postDelayed(it, 80L) }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
+        if (pkg == BillTextParser.PKG_TAOBAO) {
+            handleTaobaoPayment(event)
+            return
+        }
         if (pkg != BillTextParser.PKG_WECHAT && pkg != BillTextParser.PKG_ALIPAY) return
+        if (pkg == BillTextParser.PKG_ALIPAY && SystemClock.elapsedRealtime() < taobaoCheckoutUntil &&
+            isKnownPaymentResultActivity(pkg, event.className?.toString().orEmpty())) {
+            taobaoAlipay = true
+        }
 
         // 记录窗口切换到微信/支付宝内部任意真实页面（过滤纯布局容器与瞬时弹窗/浮层，避免覆盖 currentActivityClass 或误清防复弹锁）
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -1571,9 +1755,7 @@ class BillAccessibilityService : AccessibilityService() {
 
         val app = applicationContext
         val prefs = cachedPrefs
-        if (!prefs.autoCaptureEnabled || !prefs.a11yEnabled) return
-        if (pkg == BillTextParser.PKG_WECHAT && !prefs.listenWechat) return
-        if (pkg == BillTextParser.PKG_ALIPAY && !prefs.listenAlipay) return
+        if (!prefs.allowsAccessibilityCapture(pkg)) return
         if (!Scheduler.isScreenOn(app)) return
 
         when (event.eventType) {
@@ -1649,7 +1831,6 @@ class BillAccessibilityService : AccessibilityService() {
         lateinit var r: Runnable
         r = Runnable {
             pendingScanRunnables.remove(r)
-            if (gen != currentRetryGen) return@Runnable
             performWindowScan(app, prefs, pkg, clsSnapshot, attemptIdx, gen)
         }
         pendingScanRunnables.add(r)
@@ -1657,7 +1838,7 @@ class BillAccessibilityService : AccessibilityService() {
     }
 
     private fun canScanPaymentScreen(pkg: String): Boolean =
-        currentPkg == pkg && isPaymentFlowActive(pkg, currentActivityClass) && activePackage() == pkg
+        cachedPrefs.allowsAccessibilityCapture(pkg) && currentPkg == pkg && isPaymentFlowActive(pkg, currentActivityClass) && activePackage() == pkg
 
     private fun isCaptureCoolingDown(pkg: String): Boolean =
         System.currentTimeMillis() - lastDispatchedAt < 5_000L &&
@@ -1818,7 +1999,7 @@ class BillAccessibilityService : AccessibilityService() {
             channel = channel,
             amountCents = cents,
             merchant = merchant,
-            rawText = "[$shortCls] ${mergedLines.take(6).joinToString(" ")}".take(120),
+            rawText = mergedLines.joinToString("\n"),
             sourceTag = if (hasTransferMarker) "转账" else if (isMinimalComplete) "付款完成" else "支付成功",
             detailKey = detailKey
         )
@@ -1988,7 +2169,7 @@ class BillAccessibilityService : AccessibilityService() {
         attemptIdx: Int,
         gen: Long
     ) {
-        if (gen != currentRetryGen) return
+        if (gen != currentRetryGen || !prefs.allowsAccessibilityCapture(pkg)) return
         if (!Scheduler.isScreenOn(app) || isConfirmSheetVisible) return
         if (isChatOrNonPaymentScreen(pkg, currentActivityClass)) {
             cancelScheduledScans()
@@ -2125,7 +2306,7 @@ class BillAccessibilityService : AccessibilityService() {
             channel = channel,
             amountCents = cents,
             merchant = merchant,
-            rawText = "[$shortCls] ${mergedLines.take(6).joinToString(" ")}".take(120),
+            rawText = mergedLines.joinToString("\n"),
             sourceTag = if (hasTransferMarker) "转账" else if (isMinimalComplete) "付款完成" else "支付成功",
             detailKey = detailKey
         )
@@ -2355,28 +2536,10 @@ private fun BillQuickConfirmContent(
     val repo = remember { BillRepo.get(ctx) }
     val prefs = remember { BillPrefs(ctx) }
     val scope = rememberCoroutineScope()
-    val timeoutAction = remember { prefs.timeoutAction }
 
     val cleanedMerchant = remember(rawMerchant) { MerchantCleaner.clean(rawMerchant) }
     val ledgers = remember { repo.loadLedgers() }
     val allCats = remember { repo.sortedCategories(isIncome = false, sortByFreq = prefs.sortByFrequency) }
-    val recalledCat = remember(cleanedMerchant) { repo.recallCategoryForMerchant(cleanedMerchant) }
-
-    val initialSelectedCat = remember(recalledCat, allCats) {
-        recalledCat ?: allCats.firstOrNull()?.name ?: "餐饮"
-    }
-
-    var amountText by remember {
-        mutableStateOf(String.format(java.util.Locale.US, "%.2f", initialAmountCents / 100.0))
-    }
-    var selectedCat by remember { mutableStateOf(initialSelectedCat) }
-    var remark by remember { mutableStateOf(cleanedMerchant) }
-    var customMode by remember { mutableStateOf(false) }
-    var customCatInput by remember { mutableStateOf("") }
-    var saveAsPreset by remember { mutableStateOf(prefs.defaultSaveCustomPreset) }
-    var rememberMerchant by remember { mutableStateOf(true) }
-    var showAllCats by remember { mutableStateOf(false) }
-
     // 根据「复位默认账本」开关初始化勾选的账本
     val initialLedgerSet = remember {
         val validIds = ledgers.map { it.id }.toSet()
@@ -2388,6 +2551,26 @@ private fun BillQuickConfirmContent(
         }
     }
     var selectedLedgers by remember { mutableStateOf(initialLedgerSet) }
+    val payment = remember(pendingId) { repo.loadPendingBills().firstOrNull { it.id == pendingId } }
+    val suggestedCat = remember(payment, initialLedgerSet, allCats) {
+        payment?.let { repo.suggestCategory(it, initialLedgerSet.first()) }
+            ?: repo.recallCategoryForMerchant(cleanedMerchant)?.takeIf { cat -> allCats.any { it.name == cat } }
+    }
+    val initialSelectedCat = suggestedCat ?: allCats.firstOrNull()?.name ?: "餐饮"
+    var amountText by remember {
+        mutableStateOf(String.format(java.util.Locale.US, "%.2f", initialAmountCents / 100.0))
+    }
+    var selectedCat by remember { mutableStateOf(initialSelectedCat) }
+    var remark by remember { mutableStateOf(cleanedMerchant) }
+    var customMode by remember { mutableStateOf(false) }
+    var customCatInput by remember { mutableStateOf("") }
+    var saveAsPreset by remember { mutableStateOf(prefs.defaultSaveCustomPreset) }
+    var rememberMerchant by remember { mutableStateOf(true) }
+    var authorizeMerchant by remember(selectedLedgers, selectedCat, customMode) { mutableStateOf(false) }
+    val canAuthorize = remember { prefs.autoBookEnabled } && !isSim &&
+        payment?.merchantKey?.isNotBlank() == true && selectedLedgers.size == 1 && !customMode &&
+        allCats.any { it.name == selectedCat }
+    var showAllCats by remember { mutableStateOf(false) }
 
     val totalSeconds = remember { prefs.autoConfirmSeconds }
     var remainSec by remember { mutableStateOf(totalSeconds) }
@@ -2431,6 +2614,7 @@ private fun BillQuickConfirmContent(
         val confirmedRemark = remark.trim()
         val saveCategory = customMode && saveAsPreset && customCatInput.isNotBlank()
         val rememberCategory = rememberMerchant
+        val saveRule = canAuthorize && authorizeMerchant
         submitted = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -2445,7 +2629,8 @@ private fun BillQuickConfirmContent(
                     timestamp = originalTimestamp,
                     saveCustomAsPreset = saveCategory,
                     rememberMerchant = rememberCategory,
-                    pendingId = pendingId.takeIf { it.isNotEmpty() }
+                    pendingId = pendingId.takeIf { it.isNotEmpty() },
+                    authorizeMerchant = saveRule
                 )
                 if (saveResult == BillSaveResult.SAVED && !prefs.resetLedgerAfterConfirm) {
                     prefs.lastSelectedLedgerIds = confirmedLedgers
@@ -2468,7 +2653,7 @@ private fun BillQuickConfirmContent(
         }
     }
 
-    // 倒计时兜底（默认暂存至记账主界面，也可在设置里切换为按预选分类自动入账）
+    // 超时将付款留在待确认列表。
     LaunchedEffect(paused, totalSeconds) {
         if (paused || totalSeconds <= 0) return@LaunchedEffect
         while (remainSec > 0 && !paused && !submitted) {
@@ -2478,11 +2663,7 @@ private fun BillQuickConfirmContent(
             }
         }
         if (remainSec <= 0 && !paused && !submitted) {
-            if (timeoutAction == BillPrefs.TIMEOUT_AUTO_SAVE) {
-                confirmAndSave()
-            } else {
-                saveForLaterAndClose("超时暂存")
-            }
+            saveForLaterAndClose("超时暂存")
         }
     }
 
@@ -2568,7 +2749,7 @@ private fun BillQuickConfirmContent(
                         Text(
                             text = when {
                                 isSim -> "模拟 · $selectedCat"
-                                recalledCat != null -> "记忆：$recalledCat"
+                                suggestedCat != null -> "建议：$suggestedCat"
                                 else -> "高频：$selectedCat"
                             },
                             fontSize = 11.sp,
@@ -2582,7 +2763,6 @@ private fun BillQuickConfirmContent(
                         text = when {
                             totalSeconds <= 0 -> "手动确认"
                             paused -> "已暂停倒计时"
-                            timeoutAction == BillPrefs.TIMEOUT_AUTO_SAVE -> "${remainSec}s 后自动记入"
                             else -> "${remainSec}s 后暂存主界面"
                         },
                         fontSize = 11.sp,
@@ -2848,6 +3028,13 @@ private fun BillQuickConfirmContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+
+                if (canAuthorize) {
+                    BillAutoRuleChoice(selectedCat, payment.merchantKey, authorizeMerchant) {
+                        paused = true
+                        authorizeMerchant = it
                     }
                 }
 

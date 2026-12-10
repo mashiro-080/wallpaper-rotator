@@ -27,7 +27,7 @@ class VioletApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        runCatching { BillScreenshotObserver.ensureRegistered(this) }
+        runCatching { BillScreenshotObserver.syncRegistration(this) }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

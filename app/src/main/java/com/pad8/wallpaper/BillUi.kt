@@ -1,6 +1,5 @@
 package com.pad8.wallpaper
 
-import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -12,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,9 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -78,6 +80,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -425,7 +428,7 @@ fun BillPage(
                 }
                 ocrBusy = false
                 when {
-                    created.isEmpty() -> onShowMessage("未从所选截图中识别到微信/支付宝支出或转账")
+                    created.isEmpty() -> onShowMessage("未找到已支付的支出，请选择付款回执或银行 App 的交易明细详情")
                     created.size == 1 -> {
                         confirmingPending = created.first()
                         onShowMessage("已识别：${created.first().merchant.ifBlank { "支出" }} ${BillMoney.format(created.first().amountCents)}")
@@ -499,140 +502,147 @@ fun BillPage(
     var statsPeriod by remember { mutableStateOf(StatsPeriod.MONTH) }
     var periodOffset by remember { mutableStateOf(0) }
 
+    val fontScale = LocalDensity.current.fontScale
     Column(Modifier.fillMaxSize()) {
-        // 顶部栏：标题 + 单账本切换胶囊 + 自动监听状态胶囊 + 手机端明细/统计切换
         Column(Modifier.padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(if (wide) 14.dp else 10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "记账",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-
-                // 单账本切换胶囊
-                Box {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { showLedgerMenu = true }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+            val ledgerControls: @Composable (Modifier) -> Unit = { modifier ->
+                Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f, fill = false).widthIn(max = (112 * fontScale).dp)) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { showLedgerMenu = true }
                         ) {
-                            Text(
-                                text = activeLedger?.name ?: "日常账本",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Icon(
-                                imageVector = BillChevronDown,
-                                contentDescription = "切换账本",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = showLedgerMenu,
-                        onDismissRequest = { showLedgerMenu = false }
-                    ) {
-                        ledgers.forEach { lb ->
-                            DropdownMenuItem(
-                                text = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            text = lb.name,
-                                            fontWeight = if (lb.id == activeLedgerId) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (lb.id == activeLedgerId) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurface
-                                        )
-                                        if (lb.id == prefs.defaultLedgerId) {
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("默认", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    activeLedgerId = lb.id
-                                    prefs.activeLedgerId = lb.id
-                                    categoryFilter = ""
-                                    showLedgerMenu = false
-                                }
-                            )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("+ 新建账本", color = MaterialTheme.colorScheme.primary) },
-                            onClick = {
-                                showLedgerMenu = false
-                                showNewLedger = true
-                            }
-                        )
-                        if (activeLedger != null) {
-                            DropdownMenuItem(
-                                text = { Text("重命名「${activeLedger.name}」") },
-                                onClick = {
-                                    showLedgerMenu = false
-                                    renamingLedger = activeLedger
-                                }
-                            )
-                            if (ledgers.size > 1) {
-                                DropdownMenuItem(
-                                    text = { Text("删除当前账本", color = MaterialTheme.colorScheme.error) },
-                                    onClick = {
-                                        showLedgerMenu = false
-                                        deletingLedger = activeLedger
-                                    }
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = activeLedger?.name ?: "日常账本",
+                                    modifier = Modifier.weight(1f, fill = false),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Icon(
+                                    imageVector = BillChevronDown,
+                                    contentDescription = "切换账本",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(12.dp)
                                 )
                             }
                         }
-                    }
-                }
-
-                Spacer(Modifier.weight(1f))
-
-                // 手机端：明细 | 统计 分段切换
-                if (!wide) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Row(Modifier.padding(3.dp)) {
-                            listOf("明细", "统计").forEachIndexed { idx, label ->
-                                val sel = activeTab == idx
-                                Surface(
-                                    color = if (sel) MaterialTheme.colorScheme.surface else Color.Transparent,
-                                    shape = RoundedCornerShape(13.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(13.dp))
-                                        .clickable { activeTab = idx }
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (sel) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        DropdownMenu(
+                            expanded = showLedgerMenu,
+                            onDismissRequest = { showLedgerMenu = false }
+                        ) {
+                            ledgers.forEach { lb ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = lb.name,
+                                                fontWeight = if (lb.id == activeLedgerId) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (lb.id == activeLedgerId) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurface
+                                            )
+                                            if (lb.id == prefs.defaultLedgerId) {
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("默认", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        }
+                                    },
+                                    onClick = {
+                                        activeLedgerId = lb.id
+                                        prefs.activeLedgerId = lb.id
+                                        categoryFilter = ""
+                                        showLedgerMenu = false
+                                    }
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("+ 新建账本", color = MaterialTheme.colorScheme.primary) },
+                                onClick = {
+                                    showLedgerMenu = false
+                                    showNewLedger = true
+                                }
+                            )
+                            if (activeLedger != null) {
+                                DropdownMenuItem(
+                                    text = { Text("重命名「${activeLedger.name}」") },
+                                    onClick = {
+                                        showLedgerMenu = false
+                                        renamingLedger = activeLedger
+                                    }
+                                )
+                                if (ledgers.size > 1) {
+                                    DropdownMenuItem(
+                                        text = { Text("删除当前账本", color = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            showLedgerMenu = false
+                                            deletingLedger = activeLedger
+                                        }
                                     )
                                 }
                             }
                         }
                     }
+
+                    // 手机端：明细 | 统计 分段切换
+                    if (!wide) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Row(Modifier.padding(3.dp)) {
+                                listOf("明细", "统计").forEachIndexed { idx, label ->
+                                    val sel = activeTab == idx
+                                    Surface(
+                                        color = if (sel) MaterialTheme.colorScheme.surface else Color.Transparent,
+                                        shape = RoundedCornerShape(13.dp),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(13.dp))
+                                            .clickable { activeTab = idx }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (sel) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                HubReturnButton(onClick = onReturnHub)
+            }
+
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                // 账本和明细／统计始终相邻，空间不足时一起移到标题下方。
+                val titleWidth = 56 * fontScale
+                val ledgerWidth = 56 * fontScale + 30
+                val tabsWidth = if (wide) 0f else 48 * fontScale + 44
+                val controlsInline = maxWidth >= (titleWidth + ledgerWidth + tabsWidth + 98).dp
+                Column {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        ModuleHeaderTitle("记账", if (controlsInline) Modifier else Modifier.weight(1f))
+                        if (controlsInline) ledgerControls(Modifier.weight(1f))
+                        ModuleHeaderActions(R.drawable.mascot_bill_header, onReturnHub)
+                    }
+                    if (!controlsInline) ledgerControls(Modifier.fillMaxWidth().padding(top = 4.dp))
+                }
             }
 
             Spacer(Modifier.height(6.dp))
@@ -839,7 +849,7 @@ fun BillPage(
                     confirmingPending = null
                 }
             },
-            onSaveNew = { ledgerIds, type, cents, cat, remark, channel, savePreset ->
+            onSaveNew = { ledgerIds, type, cents, cat, remark, channel, savePreset, authorizeMerchant ->
                 saving = true
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {
@@ -854,7 +864,8 @@ fun BillPage(
                             timestamp = pendingTarget?.timestamp ?: System.currentTimeMillis(),
                             saveCustomAsPreset = savePreset,
                             rememberMerchant = pendingTarget != null && pendingTarget.merchant.isNotBlank(),
-                            pendingId = pendingTarget?.id
+                            pendingId = pendingTarget?.id,
+                            authorizeMerchant = authorizeMerchant
                         )
                     }
                     saving = false
@@ -1490,6 +1501,9 @@ private fun BillRecordRow(record: BillRecord, catColor: Color, onClick: () -> Un
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+                if (record.autoBooked) {
+                    Text("自动记账", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
             Text(
@@ -2393,7 +2407,8 @@ private fun BillRecordEditorDialog(
         categoryName: String,
         remark: String,
         channel: String,
-        saveCustomAsPreset: Boolean
+        saveCustomAsPreset: Boolean,
+        authorizeMerchant: Boolean
     ) -> Unit,
     onSaveEdit: (updated: BillRecord, saveCustomAsPreset: Boolean) -> Unit,
     onDelete: (() -> Unit)?
@@ -2409,9 +2424,9 @@ private fun BillRecordEditorDialog(
         )
     }
     val cats = remember(type) { repo.sortedCategories(isIncome = type == BillRecord.TYPE_INCOME, sortByFreq = prefs.sortByFrequency) }
-    val recalledPendingCat = remember(initialPending?.merchant, type) {
+    val recalledPendingCat = remember(initialPending, activeLedgerId, type) {
         if (initialPending != null && type == BillRecord.TYPE_EXPENSE) {
-            repo.recallCategoryForMerchant(initialPending.merchant)
+            repo.suggestCategory(initialPending, activeLedgerId)
         } else null
     }
     var selectedCat by remember(type) {
@@ -2431,6 +2446,10 @@ private fun BillRecordEditorDialog(
     var selectedLedgers by remember {
         mutableStateOf(setOf(initial?.ledgerId ?: activeLedgerId))
     }
+    val canAuthorize = remember { prefs.autoBookEnabled } && type == BillRecord.TYPE_EXPENSE &&
+        initialPending != null && initialPending.merchantKey.isNotBlank() && channel == initialPending.channel &&
+        selectedLedgers.size == 1 && !customMode && cats.any { it.name == selectedCat }
+    var authorizeMerchant by remember(selectedLedgers, selectedCat, channel, customMode, type) { mutableStateOf(false) }
 
     val topRemarks = remember(selectedCat) { repo.topRemarksForCategory(selectedCat, limit = 5) }
 
@@ -2439,6 +2458,7 @@ private fun BillRecordEditorDialog(
         title = {
             Text(
                 when {
+                    initial?.autoBooked == true -> "账单详情 · 自动记账"
                     initial != null -> "修改账单详情"
                     initialPending != null -> "确认待记支出"
                     else -> "记一笔"
@@ -2594,6 +2614,10 @@ private fun BillRecordEditorDialog(
                     }
                 }
 
+                if (canAuthorize) {
+                    BillAutoRuleChoice(selectedCat, initialPending.merchantKey, authorizeMerchant) { authorizeMerchant = it }
+                }
+
                 // 新建时支持多账本勾选（每个账本独立存一份副本）
                 if (initial == null && ledgers.size > 1) {
                     Text(
@@ -2633,7 +2657,7 @@ private fun BillRecordEditorDialog(
                     val c = cents ?: return@TextButton
                     val savePresetFlag = customMode && saveAsPreset && customCat.isNotBlank()
                     if (initial == null) {
-                        onSaveNew(selectedLedgers, type, c, finalCat, remark.trim(), channel, savePresetFlag)
+                        onSaveNew(selectedLedgers, type, c, finalCat, remark.trim(), channel, savePresetFlag, canAuthorize && authorizeMerchant)
                     } else {
                         onSaveEdit(
                             initial.copy(
@@ -2662,6 +2686,24 @@ private fun BillRecordEditorDialog(
     )
 }
 
+@Composable
+internal fun BillAutoRuleChoice(category: String, merchant: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .toggleable(value = checked, onValueChange = onCheckedChange)
+            .heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null, modifier = Modifier.padding(horizontal = 10.dp))
+        Column(Modifier.weight(1f)) {
+            Text("以后自动记为「$category」", style = MaterialTheme.typography.bodySmall)
+            Text("「$merchant」 · 所选账本与支付渠道", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 设置页：自动记账与支付种类管理卡
 
 @Composable
@@ -2675,7 +2717,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
     var listenWechat by remember { mutableStateOf(prefs.listenWechat) }
     var listenAlipay by remember { mutableStateOf(prefs.listenAlipay) }
     var listenBankSms by remember { mutableStateOf(prefs.listenBankSms) }
-    var timeoutAction by remember { mutableStateOf(prefs.timeoutAction) }
+    var autoBook by remember { mutableStateOf(prefs.autoBookEnabled) }
     var overlayBannerFallback by remember { mutableStateOf(prefs.overlayBannerFallback) }
     var screenshotOcr by remember { mutableStateOf(prefs.screenshotOcrEnabled) }
     var a11yOcrAssist by remember { mutableStateOf(prefs.a11yOcrAssist) }
@@ -2686,8 +2728,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         mediaPermOk = granted || BillScreenshotObserver.hasMediaReadPermission(ctx)
-        if (mediaPermOk && screenshotOcr) {
-            BillScreenshotObserver.ensureRegistered(ctx)
+        if (BillScreenshotObserver.syncRegistration(ctx)) {
             onShowMessage("已开启截屏自动本地 OCR 识图记账")
         } else if (!mediaPermOk) {
             onShowMessage("未授照片读取权限，仍可在记账页点「识图记账」手动选图")
@@ -2714,12 +2755,17 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 
     var showCatManager by remember { mutableStateOf(false) }
     var showLogDialog by remember { mutableStateOf(false) }
+    var showAutoRules by remember { mutableStateOf(false) }
+    var autoRules by remember { mutableStateOf<List<BillAutoRule>>(emptyList()) }
 
     val rev by repo.revision.collectAsState()
-    LaunchedEffect(rev) {
-        val (l, c) = withContext(Dispatchers.IO) { repo.loadLedgers() to repo.loadCategories() }
+    LaunchedEffect(rev, showAutoRules) {
+        val (l, c, rules) = withContext(Dispatchers.IO) {
+            Triple(repo.loadLedgers(), repo.loadCategories(), if (showAutoRules) repo.loadAutoRules() else emptyList())
+        }
         ledgers = l
         categories = c
+        autoRules = rules
         captureLogs = repo.getCaptureLogs()
         defaultLedgerId = prefs.defaultLedgerId
     }
@@ -2734,7 +2780,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 a11yAlive = BillAccessibilityService.isServiceAlive
                 a11yShotOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || BillAccessibilityService.hasScreenshotCapability
                 mediaPermOk = BillScreenshotObserver.hasMediaReadPermission(ctx)
-                if (mediaPermOk && screenshotOcr) BillScreenshotObserver.ensureRegistered(ctx)
+                BillScreenshotObserver.syncRegistration(ctx)
                 captureLogs = repo.getCaptureLogs()
             }
         }
@@ -2809,11 +2855,12 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
             )
             BillPermRow(
                 title = "无障碍服务（微信/支付宝转账必开）",
-                ok = a11yOk && a11yAlive && a11yShotOk,
+                ok = a11yOk && a11yAlive,
                 statusText = when {
                     !a11yOk -> "去授权 ›"
                     !a11yAlive -> "已断连·请重开 ›"
-                    !a11yShotOk -> "请关一次再重开激活识图 ›"
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> "运行中（页面文字识别）"
+                    !a11yShotOk -> "运行中（仅页面文字识别）"
                     else -> "运行中（支持识图）"
                 },
                 onClick = { BillPermissionHelper.openAccessibilitySettings(ctx) }
@@ -2822,12 +2869,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 title = "截屏读取权限（截屏自动 OCR）",
                 ok = mediaPermOk,
                 onClick = {
-                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        Manifest.permission.READ_MEDIA_IMAGES
-                    } else {
-                        Manifest.permission.READ_EXTERNAL_STORAGE
-                    }
-                    mediaPermLauncher.launch(perm)
+                    mediaPermLauncher.launch(BillScreenshotObserver.mediaReadPermission)
                 }
             )
             Row(
@@ -2851,9 +2893,33 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
 
             HorizontalDivider()
 
-            // 主开关 & 监听渠道 & 本地 OCR 与无障碍增强
-            BillSwitchRow("开启自动记账监听", "捕获瞬间先暂存至记账主界面，绝不丢账", autoCapture) {
-                autoCapture = it; prefs.autoCaptureEnabled = it
+            Text("记账方式", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(false to "手动记账", true to "自动记账").forEach { (enabled, label) ->
+                    FilterChip(
+                        selected = autoBook == enabled,
+                        onClick = {
+                            prefs.autoBookEnabled = enabled
+                            autoBook = enabled
+                        },
+                        label = { Text(label) },
+                        colors = billChipColors()
+                    )
+                }
+            }
+            Text(
+                if (autoBook) "符合规则的付款记入固定默认账本，新商家先待确认。"
+                else "识别成功后由你确认入账。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = { showAutoRules = true }) { Text("管理自动记账规则") }
+
+            // 监听渠道、本地 OCR 与无障碍增强
+            BillSwitchRow("自动识别支付", "通过已开启的通知、页面或截屏识别付款", autoCapture) {
+                autoCapture = it
+                prefs.autoCaptureEnabled = it
+                BillScreenshotObserver.syncRegistration(ctx)
             }
             if (autoCapture) {
                 BillSwitchRow("监听微信（含服务通知与免密扣费）", "默认开启 · 支持折叠消息逐行解析", listenWechat) {
@@ -2876,56 +2942,28 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 ) { on ->
                     screenshotOcr = on
                     prefs.screenshotOcrEnabled = on
-                    if (on) {
-                        if (BillScreenshotObserver.hasMediaReadPermission(ctx)) {
-                            mediaPermOk = true
-                            BillScreenshotObserver.ensureRegistered(ctx)
-                        } else {
-                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                Manifest.permission.READ_MEDIA_IMAGES
-                            } else {
-                                Manifest.permission.READ_EXTERNAL_STORAGE
-                            }
-                            mediaPermLauncher.launch(perm)
-                        }
-                    } else {
-                        BillScreenshotObserver.unregister(ctx)
+                    mediaPermOk = BillScreenshotObserver.hasMediaReadPermission(ctx)
+                    BillScreenshotObserver.syncRegistration(ctx)
+                    if (on && !mediaPermOk) mediaPermLauncher.launch(BillScreenshotObserver.mediaReadPermission)
+                }
+                BillSwitchRow(
+                    "无障碍页面识别",
+                    if (a11yOk) "识别微信、支付宝和淘宝结账后的支付回执" else "开启后需授予系统无障碍服务权限",
+                    a11yEnabled
+                ) {
+                    a11yEnabled = it
+                    prefs.a11yEnabled = it
+                    if (it && !a11yOk) BillPermissionHelper.openAccessibilitySettings(ctx)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && a11yEnabled && (listenWechat || listenAlipay)) {
+                    BillSwitchRow("无障碍内存 OCR 补全支付页", "支付结果页没有可读文字时，在内存中识图", a11yOcrAssist) {
+                        a11yOcrAssist = it
+                        prefs.a11yOcrAssist = it
                     }
                 }
-                if (screenshotOcr && !mediaPermOk) {
-                    OutlinedButton(
-                        onClick = {
-                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                Manifest.permission.READ_MEDIA_IMAGES
-                            } else {
-                                Manifest.permission.READ_EXTERNAL_STORAGE
-                            }
-                            mediaPermLauncher.launch(perm)
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("授予截屏读取权限（仅监听截屏）") }
-                }
-                BillSwitchRow("无障碍内存 OCR 补全微信转账", "Android 11+ 遇到微信自绘转账页时自动内存识图（不落盘、不碰聊天）", a11yOcrAssist) {
-                    a11yOcrAssist = it; prefs.a11yOcrAssist = it
-                }
-            }
-            BillSwitchRow(
-                "无障碍页面识别（微信/支付宝转账必开）",
-                if (a11yOk) "系统服务已开：可自动捕捉好友转账完成页与支付成功页" else "微信好友转账不发系统通知，点下方开启无障碍即可自动记账",
-                a11yEnabled
-            ) {
-                a11yEnabled = it; prefs.a11yEnabled = it
-                if (it && !a11yOk) BillPermissionHelper.openAccessibilitySettings(ctx)
-            }
-            if (!a11yOk) {
-                OutlinedButton(
-                    onClick = { BillPermissionHelper.openAccessibilitySettings(ctx) },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("去开启无障碍服务（支持微信转账）") }
             }
 
-            // 模式 A 倒计时时长 & 倒计时结束动作
-            Text("模式 A 悬浮窗倒计时", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("悬浮窗暂存倒计时", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2939,24 +2977,6 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                     )
                 }
             }
-            Text("倒计时结束后的动作", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    BillPrefs.TIMEOUT_PENDING to "暂存到主界面（推荐）",
-                    BillPrefs.TIMEOUT_AUTO_SAVE to "按预选分类自动入账"
-                ).forEach { (act, label) ->
-                    FilterChip(
-                        selected = timeoutAction == act,
-                        onClick = { timeoutAction = act; prefs.timeoutAction = act },
-                        label = { Text(label) },
-                        colors = billChipColors()
-                    )
-                }
-            }
-
             // 偏好开关
             BillSwitchRow("按使用频率自动排序支付种类", "越常用的种类自动排在确认框最前面", sortByFreq) {
                 sortByFreq = it; prefs.sortByFrequency = it
@@ -3039,11 +3059,50 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
         }
     }
 
+    if (showAutoRules) {
+        AlertDialog(
+            onDismissRequest = { showAutoRules = false },
+            title = { Text("自动记账规则") },
+            text = {
+                if (autoRules.isEmpty()) {
+                    Text("确认付款时勾选「以后自动记为」即可添加规则。")
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.heightIn(max = 400.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(autoRules) { rule ->
+                            val ledger = ledgers.firstOrNull { it.id == rule.ledgerId }
+                            val category = categories.firstOrNull { it.id == rule.categoryId }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(rule.merchant, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        listOfNotNull(ledger?.name, BillMoney.channelLabel(rule.channel), category?.name).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) { repo.removeAutoRule(rule) }
+                                        if (!ok) onShowMessage("规则删除失败，请重试")
+                                    }
+                                }) { Text("移除") }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showAutoRules = false }) { Text("完成") } }
+        )
+    }
+
     if (showCatManager) {
         BillCategoryManagerDialog(
             repo = repo,
             categories = categories,
             sortByFreq = sortByFreq,
+            onShowMessage = onShowMessage,
             onDismiss = { showCatManager = false }
         )
     }
@@ -3138,10 +3197,12 @@ private fun BillCategoryManagerDialog(
     repo: BillRepo,
     categories: List<BillCategory>,
     sortByFreq: Boolean,
+    onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var manageIncome by remember { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var editingCat by remember { mutableStateOf<BillCategory?>(null) }
 
@@ -3177,16 +3238,23 @@ private fun BillCategoryManagerDialog(
                     OutlinedTextField(
                         value = newName,
                         onValueChange = { newName = it },
+                        enabled = !adding,
                         singleLine = true,
                         placeholder = { Text("新增种类名") },
                         modifier = Modifier.weight(1f)
                     )
                     Button(
-                        enabled = newName.isNotBlank(),
+                        enabled = newName.isNotBlank() && !adding,
                         onClick = {
+                            if (adding) return@Button
                             val n = newName.trim()
-                            newName = ""
-                            scope.launch(Dispatchers.IO) { repo.addCategory(n, isIncome = manageIncome) }
+                            val income = manageIncome
+                            adding = true
+                            scope.launch {
+                                val added = withContext(Dispatchers.IO) { repo.addCategory(n, isIncome = income) }
+                                adding = false
+                                if (added != null) newName = "" else onShowMessage("种类保存失败，请重试")
+                            }
                         }
                     ) { Text("添加") }
                 }
@@ -3232,7 +3300,11 @@ private fun BillCategoryManagerDialog(
                                     )
                                 }
                                 TextButton(onClick = {
-                                    scope.launch(Dispatchers.IO) { repo.deleteCategory(cat.id) }
+                                    scope.launch {
+                                        if (!withContext(Dispatchers.IO) { repo.deleteCategory(cat.id) }) {
+                                            onShowMessage("种类删除失败，请重试")
+                                        }
+                                    }
                                 }) {
                                     Text("删除", color = MaterialTheme.colorScheme.error)
                                 }

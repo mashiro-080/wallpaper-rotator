@@ -8,8 +8,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.os.Bundle
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
+import android.view.View
 import android.widget.RemoteViews
+import androidx.compose.material3.ColorScheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import java.time.LocalDate
 import java.time.YearMonth
@@ -17,10 +22,22 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal enum class CalendarWidgetType(val provider: Class<out CalendarWidgetProvider>, val layout: Int) {
+    TODAY(CalendarTodayWidget::class.java, R.layout.calendar_widget_today),
+    WEEK(CalendarWeekWidget::class.java, R.layout.calendar_widget_week_strip),
+    MONTH(CalendarMonthWidget::class.java, R.layout.calendar_widget_month),
+    MONTH_AGENDA(CalendarMonthAgendaWidget::class.java, R.layout.calendar_widget_month),
+    AGENDA(CalendarAgendaWidget::class.java, R.layout.calendar_widget_agenda),
+    COUNTDOWN(CalendarCountdownProvider::class.java, R.layout.calendar_widget_countdown),
+    COUNTDOWN_WIDE(CalendarWideCountdownProvider::class.java, R.layout.calendar_widget_countdown_wide);
+
+    val countdown: Boolean get() = this == COUNTDOWN || this == COUNTDOWN_WIDE
+
+    fun component(ctx: Context) = ComponentName(ctx, provider)
+}
+
 internal object CalendarWidgets {
     private val queued = AtomicBoolean(false)
-    private val dayFormat = DateTimeFormatter.ofPattern("M/d")
-    private val cells = intArrayOf(R.id.cal_w0, R.id.cal_w1, R.id.cal_w2, R.id.cal_w3, R.id.cal_w4, R.id.cal_w5, R.id.cal_w6)
 
     fun refreshSoon(ctx: Context) {
         val app = ctx.applicationContext
@@ -32,18 +49,29 @@ internal object CalendarWidgets {
     }
 
     @Synchronized
-    fun refresh(ctx: Context) {
+    fun refresh(ctx: Context, type: CalendarWidgetType? = null, ids: IntArray = intArrayOf()) {
         val manager = AppWidgetManager.getInstance(ctx)
-        val months = manager.getAppWidgetIds(ComponentName(ctx, CalendarMonthWidget::class.java))
-        val agendas = manager.getAppWidgetIds(ComponentName(ctx, CalendarAgendaWidget::class.java))
-        val countdowns = manager.getAppWidgetIds(ComponentName(ctx, CalendarCountdownProvider::class.java))
-        if (months.isEmpty() && agendas.isEmpty() && countdowns.isEmpty()) {
-            scheduleMidnight(ctx, false)
-            return
+        val active = if (type == null) CalendarWidgetType.entries.associateWith {
+            manager.getAppWidgetIds(it.component(ctx))
+        }.filterValues { it.isNotEmpty() }
+        else if (ids.isNotEmpty()) mapOf(type to ids) else emptyMap()
+
+        if (active.isEmpty()) {
+            val hasCalendar = type != null && CalendarWidgetType.entries.any {
+                manager.getAppWidgetIds(it.component(ctx)).isNotEmpty()
+            }
+            if (!hasCalendar && !TodoWidgetCore.hasWidgets(ctx, manager)) {
+                scheduleMidnight(ctx, null)
+                return
+            }
         }
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
-        val prefs = CalendarPrefs(ctx)
+        runCatching { scheduleMidnight(ctx, today.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()) }
+            .onFailure { AppLog.d(ctx, "calendar", "安排日历组件跨天刷新失败", it) }
+
+        if (active.isEmpty()) return
+
         val settings = Prefs(ctx)
         val appearance = settings.themeAppearance
         val dark = when (appearance) {
@@ -51,126 +79,230 @@ internal object CalendarWidgets {
             "light" -> false
             else -> ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         }
-        val colors = buildScheme(accentOf(settings.themeAccent), dark, appearance != "auto")
-        val items = CalendarRepo.get(ctx).load().orEmpty()
-        scheduleMidnight(ctx, true)
-        if (countdowns.isNotEmpty()) {
-            runCatching { CalendarCountdownWidget.update(ctx, manager, countdowns, items, today, colors, dark) }
-                .onFailure { AppLog.d(ctx, "calendar", "刷新倒计时失败", it) }
+        val calendarPrefs = CalendarPrefs(ctx)
+        val action = calendarPrefs.widgetTapAction
+        val frosted = calendarPrefs.widgetBackground == CalendarWidgetBackground.FROSTED
+        val darkCard = frosted && dark
+        val background = if (frosted) todoWidgetFrostedFill(lightText = darkCard, alpha = if (darkCard) 198 else 185)
+            else Color.White.toArgb()
+        val colors = buildScheme(accentOf(settings.themeAccent), darkCard, appearance != "auto")
+        val data = WidgetCalendar(ctx, today, zone, calendarPrefs, colors, background, action)
+        active.forEach { (kind, widgetIds) ->
+            runCatching {
+                if (kind.countdown) CalendarCountdownWidget.update(ctx, manager, widgetIds, data.items, today, colors, background, action, kind, data::labels)
+                else manager.updateAppWidget(widgetIds, data.views(kind))
+            }.onFailure { AppLog.d(ctx, "calendar", "刷新日历组件失败 (${kind.name})", it) }
         }
-        if (months.isEmpty() && agendas.isEmpty()) return
-        val todos = if (prefs.showTodos) CalendarOccurrences.todos(MemoRepo.get(ctx).loadTodos(), zone) else emptyMap()
-
-        fun base(layout: Int, title: String, actionDay: LocalDate, add: Boolean) =
-            RemoteViews(ctx.packageName, layout).apply {
-                setInt(R.id.calendar_widget_body, "setBackgroundColor", colors.surfaceContainer.toArgb())
-                setTextViewText(R.id.calendar_widget_title, title)
-                setTextColor(R.id.calendar_widget_title, colors.onSurface.toArgb())
-                setTextColor(R.id.calendar_widget_add, colors.primary.toArgb())
-                setOnClickPendingIntent(R.id.calendar_widget_title, CalendarLinks.pending(ctx, today))
-                setOnClickPendingIntent(R.id.calendar_widget_add, CalendarLinks.pending(ctx, actionDay, add))
-            }
-
-        if (months.isNotEmpty()) {
-            val month = YearMonth.from(today)
-            val days = CalendarDates.monthGrid(month)
-            val hasEvent = CalendarOccurrences.between(items, days.first(), days.last()).mapTo(HashSet()) { it.date }
-            val views = base(R.layout.calendar_widget_month, "${today.year} 年 ${today.monthValue} 月", today, true)
-            views.removeAllViews(R.id.calendar_widget_rows)
-            val week = RemoteViews(ctx.packageName, R.layout.calendar_widget_week)
-            cells.forEachIndexed { index, cell ->
-                week.setTextViewText(cell, "一二三四五六日"[index].toString())
-                week.setTextColor(cell, colors.onSurfaceVariant.toArgb())
-            }
-            views.addView(R.id.calendar_widget_rows, week)
-            days.chunked(7).forEach { dates ->
-                val row = RemoteViews(ctx.packageName, R.layout.calendar_widget_week)
-                dates.forEachIndexed { index, date ->
-                    val cell = cells[index]
-                    val lunar = if (prefs.showLunar || prefs.showHolidays) CalendarDates.lunar(date) else null
-                    val holiday = lunar?.takeIf { prefs.showHolidays }?.let { CalendarHolidays.on(date, it) }
-                    val badge = when {
-                        holiday?.work == true -> "班"
-                        holiday?.rest == true -> "休"
-                        else -> ""
-                    }
-                    val sub = holiday?.name ?: lunar?.takeIf { prefs.showLunar }?.let {
-                        if (it.day == 1) it.monthLabel() else it.dayLabel()
-                    }.orEmpty()
-                    val mark = if (date in hasEvent || date in todos) "•" else ""
-                    row.setTextViewText(cell, "${date.dayOfMonth}$badge$mark" + if (sub.isNotBlank()) "\n$sub" else "")
-                    val color = when {
-                        date == today -> colors.onPrimaryContainer
-                        date.month != month.month -> colors.onSurfaceVariant.copy(alpha = 0.65f)
-                        holiday?.rest == true -> colors.error
-                        holiday?.work == true -> colors.tertiary
-                        else -> colors.onSurface
-                    }
-                    if (date == today) row.setInt(cell, "setBackgroundColor", colors.primaryContainer.toArgb())
-                    row.setTextColor(cell, color.toArgb())
-                    row.setContentDescription(cell, "${dayFormat.format(date)} ${holiday?.name.orEmpty()}$badge ${if (mark.isNotEmpty()) "有事项" else ""}")
-                    row.setOnClickPendingIntent(cell, CalendarLinks.pending(ctx, date))
-                }
-                views.addView(R.id.calendar_widget_rows, row)
-            }
-            manager.updateAppWidget(months, views)
-        }
-
-        if (agendas.isNotEmpty()) {
-            val views = base(R.layout.calendar_widget_agenda, "近日行程", today, true)
-            val days = today.plusDays(13)
-            val entries = (CalendarOccurrences.between(items, today, days).map { occurrence ->
-                WidgetAgendaLine(occurrence.date, occurrence.item.minute ?: -1,
-                    "${occurrence.item.kind.label} · ${occurrence.item.title}")
-            } + todos.asSequence().filter { it.key in today..days }.flatMap { (day, entries) ->
-                entries.asSequence().map { WidgetAgendaLine(day, 1440, "待办 · ${it.title}") }
-            }).sortedWith(compareBy({ it.date }, { it.minute })).take(3)
-            intArrayOf(R.id.calendar_widget_item1, R.id.calendar_widget_item2, R.id.calendar_widget_item3)
-                .forEachIndexed { index, id ->
-                    val line = entries.getOrNull(index)
-                    val clock = line?.minute?.takeIf { it in 0..1439 }?.let { " ${formatCalendarMinute(it)}" }.orEmpty()
-                    views.setTextColor(id, if (line == null) colors.onSurfaceVariant.toArgb() else colors.onSurface.toArgb())
-                    views.setTextViewText(id, line?.let { "${dayFormat.format(it.date)}$clock   ${it.title}" } ?: if (index == 0) "近期没有事项" else "")
-                    views.setOnClickPendingIntent(id, CalendarLinks.pending(ctx, line?.date ?: today))
-                }
-            manager.updateAppWidget(agendas, views)
-        }
-
     }
 
-    private data class WidgetAgendaLine(val date: LocalDate, val minute: Int, val title: String)
-
-    private fun scheduleMidnight(ctx: Context, active: Boolean) {
+    private fun scheduleMidnight(ctx: Context, next: Long?) {
         val alarm = ctx.getSystemService(AlarmManager::class.java) ?: return
         val intent = Intent(ctx, CalendarReceiver::class.java).setAction(CalendarReminders.WIDGET_TICK)
-        val pi = PendingIntent.getBroadcast(ctx, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or if (active) PendingIntent.FLAG_UPDATE_CURRENT else PendingIntent.FLAG_NO_CREATE) ?: return
-        if (active) {
-            val zone = ZoneId.systemDefault()
-            val next = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S || alarm.canScheduleExactAlarms()) {
-                try {
-                    alarm.setExactAndAllowWhileIdle(AlarmManager.RTC, next, pi)
-                    return
-                } catch (_: SecurityException) {
-                    // 权限可能在查询后变化，继续用普通闹钟跨天刷新。
-                }
-            }
-            alarm.setAndAllowWhileIdle(AlarmManager.RTC, next, pi)
-        } else {
+        val lookup = if (next == null) PendingIntent.FLAG_NO_CREATE else PendingIntent.FLAG_UPDATE_CURRENT
+        val pi = PendingIntent.getBroadcast(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE or lookup) ?: return
+        if (next == null) {
             alarm.cancel(pi)
             pi.cancel()
+        } else {
+            setIdleAlarmWithFallback(alarm, AlarmManager.RTC, next, pi)
         }
     }
 }
 
-abstract class CalendarWidgetProvider : AppWidgetProvider() {
-    private fun update(context: Context) {
+private class WidgetCalendar(
+    private val ctx: Context,
+    private val today: LocalDate,
+    private val zone: ZoneId,
+    private val prefs: CalendarPrefs,
+    private val colors: ColorScheme,
+    private val background: Int,
+    private val action: CalendarWidgetTapAction
+) {
+    private val showLunar = prefs.showLunar
+    private val showHolidays = prefs.showHolidays
+    val items by lazy(LazyThreadSafetyMode.NONE) { CalendarRepo.get(ctx).load().orEmpty() }
+    private val todos by lazy(LazyThreadSafetyMode.NONE) {
+        if (prefs.showTodos) CalendarOccurrences.todos(MemoRepo.get(ctx).loadTodos(), zone) else emptyMap()
+    }
+    private val dayLabels = mutableMapOf<LocalDate, CalendarDayLabels>()
+
+    fun labels(day: LocalDate): CalendarDayLabels = dayLabels.getOrPut(day) {
+        CalendarDates.labels(day, showLunar, showHolidays)
+    }
+
+    private val dateLinks = mutableMapOf<LocalDate, PendingIntent>()
+
+    private fun tap(day: LocalDate): PendingIntent = dateLinks.getOrPut(day) {
+        CalendarLinks.widgetTap(ctx, day, action)
+    }
+
+    fun views(kind: CalendarWidgetType): RemoteViews = RemoteViews(ctx.packageName, kind.layout).apply {
+        setInt(R.id.calendar_widget_body, "setBackgroundColor", background)
+        when (kind) {
+            CalendarWidgetType.TODAY -> bindToday()
+            CalendarWidgetType.WEEK -> bindWeek()
+            CalendarWidgetType.MONTH -> bindMonth(showAgenda = false)
+            CalendarWidgetType.MONTH_AGENDA -> bindMonth(showAgenda = true)
+            CalendarWidgetType.AGENDA -> bindAgenda()
+            else -> error("倒计时使用独立布局")
+        }
+    }
+
+    private fun RemoteViews.bindToday() {
+        val labels = labels(today)
+        val weekdayAndLunar = listOfNotNull("周${weekday(today)}", labels.lunar?.label()).joinToString(" · ")
+        val detail = listOfNotNull(weekdayAndLunar, labels.holidayCaption).joinToString("\n")
+        setTextViewText(R.id.calendar_widget_title, "${today.monthValue} 月 ${today.dayOfMonth} 日")
+        setTextViewText(R.id.calendar_widget_detail, detail)
+        setContentDescription(R.id.calendar_widget_detail,
+            listOf("周${weekday(today)}", labels.detail()).filter { it.isNotEmpty() }.joinToString(" · "))
+        setTextColor(R.id.calendar_widget_title, colors.onSurface.toArgb())
+        setTextColor(R.id.calendar_widget_detail, colors.onSurfaceVariant.toArgb())
+        setOnClickPendingIntent(R.id.calendar_widget_body, tap(today))
+    }
+
+    private fun RemoteViews.bindWeek() {
+        val start = CalendarDates.weekStart(today)
+        val days = List(7) { start.plusDays(it.toLong()) }
+        bindDays(days, markedDays(days), compact = true)
+    }
+
+    private fun RemoteViews.bindMonth(showAgenda: Boolean) {
+        val month = YearMonth.from(today)
+        val days = CalendarDates.monthGrid(month)
+        val marked = markedDays(days)
+        bindHeader("${month.year} 年 ${month.monthValue} 月")
+        removeAllViews(R.id.calendar_widget_rows)
+        val week = RemoteViews(ctx.packageName, R.layout.calendar_widget_week)
+        cells.forEachIndexed { index, cell ->
+            week.setTextViewText(cell, WEEKDAYS[index].toString())
+            week.setTextColor(cell, colors.onSurfaceVariant.toArgb())
+        }
+        addView(R.id.calendar_widget_rows, week)
+        days.chunked(7).forEach { row ->
+            addView(R.id.calendar_widget_rows, RemoteViews(ctx.packageName, R.layout.calendar_widget_week).apply {
+                bindDays(row, marked, compact = false)
+            })
+        }
+
+        val agenda = R.id.calendar_widget_month_agenda
+        setViewVisibility(agenda, if (showAgenda) View.VISIBLE else View.GONE)
+        if (showAgenda) {
+            val title = "今日行程"
+            val entries = agendaLines(today, today).take(2).map { it.format(includeDate = false) }
+            val detail = entries.ifEmpty { listOf("今天暂无事项") }.joinToString("\n")
+            setTextViewText(agenda, SpannableString("$title\n$detail").apply {
+                setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, title.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            })
+            setTextColor(agenda, colors.onSurface.toArgb())
+            setOnClickPendingIntent(agenda, CalendarLinks.pending(ctx, today))
+        }
+    }
+
+    private fun RemoteViews.bindHeader(title: String) {
+        setTextViewText(R.id.calendar_widget_title, title)
+        setTextColor(R.id.calendar_widget_title, colors.onSurface.toArgb())
+        setTextColor(R.id.calendar_widget_add, colors.primary.toArgb())
+        val openCalendar = CalendarLinks.pending(ctx, today)
+        setOnClickPendingIntent(R.id.calendar_widget_title, openCalendar)
+        setOnClickPendingIntent(R.id.calendar_widget_icon, openCalendar)
+        setOnClickPendingIntent(R.id.calendar_widget_add, CalendarLinks.widgetTap(ctx, today, action, addInApp = true))
+    }
+
+    private fun markedDays(days: List<LocalDate>): Set<LocalDate> =
+        CalendarOccurrences.between(items, days.first(), days.last()).mapTo(HashSet()) { it.date }
+
+    private fun RemoteViews.bindDays(days: List<LocalDate>, marked: Set<LocalDate>, compact: Boolean) {
+        days.forEachIndexed { index, day ->
+            val cell = cells[index]
+            val labels = labels(day)
+            val holiday = labels.holiday
+            val hasItem = day in marked || day in todos
+            val label = "${day.dayOfMonth}${labels.badge}${if (hasItem) "•" else ""}"
+            val text = if (compact) weekLabel(day, label, labels.cellCaption)
+            else listOfNotNull(label, labels.cellCaption).joinToString("\n")
+            val color = when {
+                day == today -> colors.onPrimaryContainer
+                !compact && day.month != today.month -> colors.onSurfaceVariant.copy(alpha = 0.65f)
+                holiday?.rest == true -> colors.error
+                holiday?.work == true -> colors.tertiary
+                else -> colors.onSurface
+            }
+            val fill = when {
+                day == today -> colors.primaryContainer
+                holiday?.rest == true -> colors.errorContainer.copy(alpha = 0.32f)
+                else -> Color.Transparent
+            }
+            setInt(cell, "setBackgroundColor", fill.toArgb())
+            setTextColor(cell, color.toArgb())
+            setTextViewText(cell, text)
+            setContentDescription(cell, listOfNotNull(
+                "${day.format(dayFormat)} 周${weekday(day)}",
+                labels.detail().takeIf { it.isNotEmpty() },
+                "有事项".takeIf { hasItem }
+            ).joinToString("，"))
+            setOnClickPendingIntent(cell, tap(day))
+        }
+    }
+
+    private fun RemoteViews.bindAgenda() {
+        val lines = agendaLines(today, today.plusDays(13))
+        bindHeader("近日行程")
+        agendaRows.forEachIndexed { index, id ->
+            val line = lines.getOrNull(index)
+            val text = line?.format(includeDate = true) ?: if (index == 0) "近期没有事项" else ""
+            setTextColor(id, (if (line == null) colors.onSurfaceVariant else colors.onSurface).toArgb())
+            setTextViewText(id, text)
+            setOnClickPendingIntent(id, tap(line?.date ?: today))
+        }
+    }
+
+    private fun agendaLines(from: LocalDate, to: LocalDate): List<AgendaLine> {
+        val events = CalendarOccurrences.between(items, from, to)
+            .map { AgendaLine(it.date, it.item.minute ?: -1, "${it.item.kind.label} · ${it.item.title}") }
+        val upcomingTodos = todos.filterKeys { it in from..to }.flatMap { (day, list) ->
+            list.map { AgendaLine(day, 1440, "待办 · ${it.title}") }
+        }
+        return (events + upcomingTodos).sortedWith(compareBy({ it.date }, { it.minute }))
+    }
+
+    private fun AgendaLine.format(includeDate: Boolean): String {
+        val date = if (includeDate) {
+            val labels = labels(date)
+            listOfNotNull(date.format(dayFormat) + labels.badge, labels.cellCaption).joinToString(" ")
+        } else null
+        val clock = minute.takeIf { it in 0..1439 }?.let(::formatCalendarMinute)
+        return listOfNotNull(date, clock, title).joinToString(" ")
+    }
+
+    private data class AgendaLine(val date: LocalDate, val minute: Int, val title: String)
+
+    private companion object {
+        val dayFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d")
+        const val WEEKDAYS = "一二三四五六日"
+        val cells = intArrayOf(R.id.cal_w0, R.id.cal_w1, R.id.cal_w2, R.id.cal_w3, R.id.cal_w4, R.id.cal_w5, R.id.cal_w6)
+        val agendaRows = intArrayOf(R.id.calendar_widget_item1, R.id.calendar_widget_item2, R.id.calendar_widget_item3)
+
+        fun weekday(day: LocalDate) = WEEKDAYS[day.dayOfWeek.value - 1]
+
+        fun weekLabel(day: LocalDate, label: String, caption: String?): CharSequence =
+            SpannableString(listOfNotNull(weekday(day).toString(), label, caption).joinToString("\n")).apply {
+                setSpan(RelativeSizeSpan(0.86f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(1.15f), 2, 2 + label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (caption != null) {
+                    setSpan(RelativeSizeSpan(0.8f), 3 + label.length, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+    }
+}
+
+abstract class CalendarWidgetProvider internal constructor(private val type: CalendarWidgetType) : AppWidgetProvider() {
+    private fun update(context: Context, ids: IntArray) {
         val pending = goAsync()
         val app = context.applicationContext
         AppExecutors.bg.execute {
             try {
-                CalendarWidgets.refresh(app)
+                CalendarWidgets.refresh(app, type, ids)
             } catch (e: Exception) {
                 AppLog.d(app, "calendar", "更新日历组件失败", e)
             } finally {
@@ -179,10 +311,22 @@ abstract class CalendarWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) = update(context)
-    override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, id: Int, options: Bundle) = update(context)
-    override fun onDisabled(context: Context) = update(context)
+    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) = update(context, ids)
+    override fun onDisabled(context: Context) = update(context, intArrayOf())
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        if (type.countdown) CountdownPrefs(context).delete(appWidgetIds)
+    }
+
+    override fun onRestored(context: Context, oldWidgetIds: IntArray, newWidgetIds: IntArray) {
+        if (type.countdown) CountdownPrefs(context).restore(oldWidgetIds, newWidgetIds)
+    }
 }
 
-class CalendarMonthWidget : CalendarWidgetProvider()
-class CalendarAgendaWidget : CalendarWidgetProvider()
+class CalendarTodayWidget : CalendarWidgetProvider(CalendarWidgetType.TODAY)
+class CalendarWeekWidget : CalendarWidgetProvider(CalendarWidgetType.WEEK)
+class CalendarMonthWidget : CalendarWidgetProvider(CalendarWidgetType.MONTH)
+class CalendarMonthAgendaWidget : CalendarWidgetProvider(CalendarWidgetType.MONTH_AGENDA)
+class CalendarAgendaWidget : CalendarWidgetProvider(CalendarWidgetType.AGENDA)
+class CalendarCountdownProvider : CalendarWidgetProvider(CalendarWidgetType.COUNTDOWN)
+class CalendarWideCountdownProvider : CalendarWidgetProvider(CalendarWidgetType.COUNTDOWN_WIDE)

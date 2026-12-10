@@ -35,25 +35,15 @@ object TodoReminder {
         )
     }
 
-    fun schedule(ctx: Context, item: TodoItem) {
-        if (item.done || item.dueAt <= System.currentTimeMillis()) {
+    fun schedule(ctx: Context, item: TodoItem, now: Long = System.currentTimeMillis()) {
+        if (item.done || item.dueAt <= now) {
             cancel(ctx, item.id)
             return
         }
         try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val pi = pendingIntent(ctx, item.id, item.dueAt) ?: return
-            val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
-            if (exact) {
-                try {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
-                } catch (_: RuntimeException) {
-                    // 权限可能在查询与排程之间被收回。
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
-                }
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.dueAt, pi)
-            }
+            setIdleAlarmWithFallback(am, AlarmManager.RTC_WAKEUP, item.dueAt, pi)
             dismissNotification(ctx, item.id)
             AppLog.d(ctx, "todo", "排待办提醒 ${AppLog.time(item.dueAt)}")
         } catch (e: Exception) {
@@ -141,10 +131,12 @@ class TodoReminderReceiver : BroadcastReceiver() {
                 synchronized(repo) {
                     val item = repo.loadTodos().firstOrNull { it.id == id }
                     // 升级前已排定的闹钟没有时间戳，仍以当前待办的到期时间检查。
-                    if (item != null && !item.done && item.dueAt in 1L..System.currentTimeMillis() &&
+                    if (item != null && !item.done && item.dueAt > 0 &&
                         (scheduledDueAt == 0L || scheduledDueAt == item.dueAt)
                     ) {
-                        TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { "有待办事项到期" })
+                        val now = System.currentTimeMillis()
+                        if (item.dueAt > now) TodoReminder.schedule(ctx, item, now)
+                        else TodoReminder.notifyNow(ctx, item.id, item.title.ifBlank { "有待办事项到期" })
                     }
                 }
             } catch (t: Throwable) {

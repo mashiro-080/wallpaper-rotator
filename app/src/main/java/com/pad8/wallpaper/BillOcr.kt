@@ -17,8 +17,6 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 纯本地离线中文 OCR 账单识图引擎（Google ML Kit Bundled Chinese）：
@@ -117,7 +115,7 @@ object BillOcrEngine {
     private val waitReceiverRegex = Regex("待([^\\s，,。]{1,20}?)(?:确认)?收款")
     private val recipientAcceptedRegex = Regex("([^\\s，,。]{1,20}?)已收款")
     private val transferTimeRegex = Regex("转账时间[：:\\s]*([0-9]{4}[年\\-/][0-9]{1,2}[月\\-/][0-9]{1,2}日?\\s*[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)")
-    private val transactionNumberRegex = Regex("(?:微信支付单号|支付宝交易号|支付单号|交易单号|交易号)[：:\\s]*([0-9]{12,64})(?![0-9])")
+    private val transactionNumberRegex = Regex("(?:微信支付单号|支付宝交易号|支付单号|交易单号|交易流水号|交易号)[：:\\s]*([0-9]{12,64})(?![0-9])")
     private val transferToRegex = Regex("(?:转给|转账给|收款方|收款人|商户全称|商户名称|商品|扣费项目)[：:\\s]+([^\\n，,。]{1,28})")
 
     /** 判断 OCR 结果是否仅包含系统状态栏文字（典型 FLAG_SECURE 支付密码窗黑屏特征：仅有 9:02 / 5G / 电量，无业务中文） */
@@ -198,10 +196,15 @@ object BillOcrEngine {
         strictLiveMode: Boolean = false,
         redPacketSenderActivity: Boolean = false
     ): OcrBillResult? {
-        val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val lines = PaymentReceipts.lines(rawText)
         if (lines.isEmpty()) return null
         val flat = lines.joinToString(" ")
         if (hasUnpaidStatus(flat)) return null
+        if (!strictLiveMode) {
+            if (PaymentReceipts.unsuitableScreenshot(lines)) return null
+            if (PaymentReceipts.bankDetail(lines)) return PaymentReceipts.bank(lines)
+            if ("订单详情" in lines) return PaymentReceipts.paidOrder(lines)
+        }
 
         // 实时识别跳过历史转账详情，主动识图仍允许读取。
         if (strictLiveMode && liveHistoryDetailMarkers.any { flat.contains(it) }) return null
@@ -237,7 +240,8 @@ object BillOcrEngine {
         val isMinimalCompletePage = strictLiveMode && hasDoneButton && lines.size <= 12 &&
             (strictCurrencyDecimalRegex.containsMatchIn(flat) || strictNegativeDecimalRegex.containsMatchIn(flat))
         val hasLiveCompletedMarker = hasWaitPayee || isMinimalCompletePage ||
-            liveCompletedResultMarkers.any { flat.contains(it) }
+            (if (strictLiveMode) liveCompletedResultMarkers.any(flat::contains)
+             else PaymentReceipts.completed(lines) || lines.any { it in liveCompletedResultMarkers })
         val hasPayContext = if (strictLiveMode) {
             hasLiveCompletedMarker
         } else {
@@ -266,7 +270,8 @@ object BillOcrEngine {
         }
 
         // 4. 提取核心支出金额（实时无障碍模式严格要求两位小数 .XX，彻底杜绝取消支付退回后误识乱码大整数！）
-        val cents = extractBestAmountCents(lines, flat, strictDecimalOnly = strictLiveMode) ?: return null
+        val cents = (if (!strictLiveMode && PaymentReceipts.completed(lines)) PaymentReceipts.paidAmount(lines)
+            else extractBestAmountCents(lines, flat, strictDecimalOnly = strictLiveMode)) ?: return null
 
         // 5. 判定交易类型标签
         val isTransfer = flat.contains("已转账") || flat.contains("转账成功") ||
@@ -438,43 +443,52 @@ object BillOcrEngine {
 
 /**
  * 截屏自动识图监听器：
- * 监听 MediaStore 图片新增事件（零轮询、待机 0 耗电），仅处理最近 15 秒内产生的 Screenshots 截图，
+ * 监听 MediaStore 图片新增事件（零轮询、待机 0 耗电），在限定时间范围内查找新截图，
  * 本地离线 OCR 识别为支出/转账后自动落盘至「待确认支出」并触发浮窗确认。
  */
 object BillScreenshotObserver {
 
-    private val registered = AtomicBoolean(false)
-    private val lastProcessedMediaId = AtomicLong(-1L)
-    private val lastScanAt = AtomicLong(0L)
+    private val registrationLock = Any()
+    private const val RECENT_SCREENSHOT_SECONDS = 18
+    private const val MAX_SCREENSHOTS_PER_SCAN = 4
+    private const val MAX_PROCESSED_IDS = 64
+    private val processedIds = LinkedHashSet<Long>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var observer: ContentObserver? = null
+    @Volatile private var observer: ContentObserver? = null
 
-    fun hasMediaReadPermission(ctx: Context): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val mediaReadPermission: String
+        get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_IMAGES
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        return ctx.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
-    }
 
-    fun ensureRegistered(ctx: Context) {
+    fun hasMediaReadPermission(ctx: Context): Boolean =
+        ctx.checkSelfPermission(mediaReadPermission) == PackageManager.PERMISSION_GRANTED
+
+    fun syncRegistration(ctx: Context): Boolean = synchronized(registrationLock) {
         val app = ctx.applicationContext
-        if (!BillPrefs(app).screenshotOcrEnabled) return
-        if (!hasMediaReadPermission(app)) return
-        if (!registered.compareAndSet(false, true)) return
+        val prefs = BillPrefs(app)
+        if (!prefs.autoScreenshotEnabled || !hasMediaReadPermission(app)) {
+            observer?.let { current ->
+                observer = null
+                runCatching { app.contentResolver.unregisterContentObserver(current) }
+                    .onFailure { AppLog.d(app, "bill_ocr", "解除截屏监听失败", it) }
+            }
+            return@synchronized false
+        }
+        if (observer != null) return@synchronized true
 
         val obs = object : ContentObserver(mainHandler) {
+            private val scan = Runnable {
+                AppExecutors.bg.execute { checkRecentScreenshots(app, this, retryAttempt = 0) }
+            }
+
             override fun onChange(selfChange: Boolean, uri: Uri?) {
                 super.onChange(selfChange, uri)
-                if (!BillPrefs(app).autoCaptureEnabled || !BillPrefs(app).screenshotOcrEnabled) return
-                val now = System.currentTimeMillis()
-                // 截屏写入通常会连发 2~3 次 onChange，防抖 650ms 并 380ms 后极速解析
-                if (now - lastScanAt.get() < 650L) return
-                lastScanAt.set(now)
-                mainHandler.postDelayed({
-                    AppExecutors.bg.execute { checkLatestScreenshot(app, retryAttempt = 0) }
-                }, 380L)
+                if (observer !== this || !prefs.autoScreenshotEnabled) return
+                mainHandler.removeCallbacks(scan)
+                mainHandler.postDelayed(scan, 380L)
             }
         }
         runCatching {
@@ -484,100 +498,104 @@ object BillScreenshotObserver {
                 obs
             )
             observer = obs
-        }.onFailure {
-            registered.set(false)
+            true
+        }.getOrElse {
+            AppLog.d(app, "bill_ocr", "注册截屏监听失败", it)
+            false
         }
     }
 
-    fun unregister(ctx: Context) {
-        val obs = observer ?: return
-        observer = null
-        registered.set(false)
-        runCatching { ctx.applicationContext.contentResolver.unregisterContentObserver(obs) }
-    }
-
-    private fun scheduleFlushRetry(app: Context, retryAttempt: Int) {
+    private fun scheduleFlushRetry(app: Context, source: ContentObserver, retryAttempt: Int) {
         if (retryAttempt >= 4) return
         mainHandler.postDelayed({
-            AppExecutors.bg.execute { checkLatestScreenshot(app, retryAttempt + 1) }
+            AppExecutors.bg.execute { checkRecentScreenshots(app, source, retryAttempt + 1) }
         }, 450L)
     }
 
     @Synchronized
-    private fun checkLatestScreenshot(app: Context, retryAttempt: Int = 0) {
+    private fun checkRecentScreenshots(app: Context, source: ContentObserver, retryAttempt: Int) {
         val prefs = BillPrefs(app)
-        if (!prefs.autoCaptureEnabled || !prefs.screenshotOcrEnabled || !hasMediaReadPermission(app)) return
-        val proj = mutableListOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_ADDED
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            proj.add(MediaStore.Images.Media.RELATIVE_PATH)
-            proj.add(MediaStore.Images.Media.IS_PENDING)
-        } else {
-            @Suppress("DEPRECATION")
-            proj.add(MediaStore.Images.Media.DATA)
-        }
-        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
-        val nowSec = System.currentTimeMillis() / 1000L
-
-        runCatching {
+        fun active() = observer === source && prefs.autoScreenshotEnabled && hasMediaReadPermission(app)
+        if (!active()) return
+        val idColumn = MediaStore.Images.Media._ID
+        val nameColumn = MediaStore.Images.Media.DISPLAY_NAME
+        val dateColumn = MediaStore.Images.Media.DATE_ADDED
+        val pendingColumn = MediaStore.Images.Media.IS_PENDING
+        val pathColumn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Images.Media.RELATIVE_PATH
+            else {
+                @Suppress("DEPRECATION")
+                MediaStore.Images.Media.DATA
+            }
+        val projection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+            arrayOf(idColumn, nameColumn, dateColumn, pathColumn, pendingColumn)
+        else arrayOf(idColumn, nameColumn, dateColumn, pathColumn)
+        val now = System.currentTimeMillis() / 1000L
+        val candidates = runCatching {
             app.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                proj.toTypedArray(),
-                null,
-                null,
-                sort
-            )?.use { c ->
-                if (!c.moveToFirst()) return
-                val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
-                if (id == lastProcessedMediaId.get()) return
-                val dateAdded = c.getLong(c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED))
-                if (nowSec - dateAdded > 18L) return
-
-                val name = c.getString(c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)).orEmpty().lowercase()
-                val pathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    MediaStore.Images.Media.RELATIVE_PATH
-                } else {
-                    @Suppress("DEPRECATION")
-                    MediaStore.Images.Media.DATA
-                }
-                val path = c.getString(c.getColumnIndexOrThrow(pathCol)).orEmpty().lowercase()
-                val isShot = path.contains("screenshot") || name.contains("screenshot") ||
-                    path.contains("截屏") || name.contains("截屏") || name.contains("screen_shot")
-                if (!isShot) return
-
-                // 澎湃 OS / Android 10+ 截屏刚写入时处于 IS_PENDING=1，绝不提前标记已处理，延后 450ms 等落盘再扫
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val pendingIdx = c.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
-                    if (pendingIdx >= 0 && c.getInt(pendingIdx) != 0) {
-                        scheduleFlushRetry(app, retryAttempt)
-                        return
+                projection,
+                "$dateColumn >= ? AND $dateColumn <= ?",
+                arrayOf((now - RECENT_SCREENSHOT_SECONDS).toString(), now.toString()),
+                "$dateColumn DESC, $idColumn DESC"
+            )?.use { cursor ->
+                val idIndex = cursor.getColumnIndexOrThrow(idColumn)
+                val nameIndex = cursor.getColumnIndexOrThrow(nameColumn)
+                val pathIndex = cursor.getColumnIndexOrThrow(pathColumn)
+                val pendingIndex = cursor.getColumnIndex(pendingColumn)
+                buildList {
+                    while (size < MAX_SCREENSHOTS_PER_SCAN && cursor.moveToNext()) {
+                        val id = cursor.getLong(idIndex)
+                        if (id in processedIds) continue
+                        val path = cursor.getString(pathIndex).orEmpty()
+                        val name = cursor.getString(nameIndex).orEmpty()
+                        if (isScreenshotMedia(path, name)) {
+                            add(Screenshot(id, pendingIndex >= 0 && cursor.getInt(pendingIndex) != 0))
+                        }
                     }
                 }
-
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                val (decoded, parsed) = BillOcrEngine.recognizeUriWithStatusSync(app, uri)
-                if (!decoded) {
-                    // 文件流可能尚未完全 flush，延后重试，避免把这张截图永久跳过
-                    scheduleFlushRetry(app, retryAttempt)
-                    return
-                }
-                lastProcessedMediaId.set(id)
-                if (parsed == null || !prefs.autoCaptureEnabled || !prefs.screenshotOcrEnabled) return
-
-                BillCaptureDispatcher.dispatch(
-                    ctx = app,
-                    source = "截屏OCR",
-                    channel = parsed.channel,
-                    amountCents = parsed.amountCents,
-                    merchant = parsed.merchant,
-                    rawText = parsed.rawSnippet,
-                    sourceTag = parsed.sourceTag,
-                    detailKey = parsed.detailKey
-                )
-            }
+            }.orEmpty()
+        }.getOrElse {
+            AppLog.d(app, "bill_ocr", "查询近期截屏失败", it)
+            return
         }
+
+        var retry = false
+        for ((id, pending) in candidates.asReversed()) {
+            if (!active()) return
+            if (pending) {
+                retry = true
+                continue
+            }
+            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+            val (decoded, parsed) = BillOcrEngine.recognizeUriWithStatusSync(app, uri)
+            if (!decoded) {
+                retry = true
+                continue
+            }
+            if (!active()) return
+            processedIds.add(id)
+            if (processedIds.size > MAX_PROCESSED_IDS) processedIds.remove(processedIds.first())
+            if (parsed == null) continue
+
+            BillCaptureDispatcher.dispatch(
+                ctx = app,
+                source = "截屏OCR",
+                channel = parsed.channel,
+                amountCents = parsed.amountCents,
+                merchant = parsed.merchant,
+                rawText = parsed.rawSnippet,
+                sourceTag = parsed.sourceTag,
+                detailKey = parsed.detailKey
+            )
+        }
+        if (retry) scheduleFlushRetry(app, source, retryAttempt)
     }
+
+    private data class Screenshot(val id: Long, val pending: Boolean)
+}
+
+internal fun isScreenshotMedia(path: String, name: String): Boolean {
+    val location = path.lowercase()
+    val filename = name.lowercase()
+    return listOf("screenshot", "screen_shot", "截屏", "截图").any { it in location || it in filename }
 }

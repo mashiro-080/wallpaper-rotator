@@ -28,7 +28,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Calendar
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
 /** 把图片裁成屏幕比例并设成桌面/锁屏壁纸 */
@@ -439,7 +441,7 @@ object Switcher {
             prefs.lastMessage = msg
         }
         AppLog.d(ctx, "switch", "结果：" + msg)
-        Scheduler.afterSwitch(ctx)
+        if (ok) Scheduler.afterSwitch(ctx)
         WidgetCore.scheduleRefresh(ctx)
         if (ok) TodoWidgetCore.onWallpaperChanged(ctx)
         return ok to msg
@@ -476,7 +478,7 @@ object Switcher {
         }
         prefs.lastMessage = result.second
         AppLog.d(ctx, "switch", "结果：" + result.second)
-        Scheduler.afterSwitch(ctx)
+        if (result.first || !force) Scheduler.afterSwitch(ctx)
         WidgetCore.scheduleRefresh(ctx)
         if (result.first) TodoWidgetCore.onWallpaperChanged(ctx)
         return result
@@ -646,17 +648,17 @@ object Scheduler {
     fun nextDueAt(prefs: Prefs, from: Long = System.currentTimeMillis()): Long {
         if (prefs.scheduleMode == "daily") {
             val minute = prefs.dailyMinute.coerceIn(0, 24 * 60 - 1)
-            val cal = Calendar.getInstance().apply {
-                timeInMillis = from
-                set(Calendar.HOUR_OF_DAY, minute / 60)
-                set(Calendar.MINUTE, minute % 60)
-                set(Calendar.SECOND, 0)
-                set(Calendar.MILLISECOND, 0)
-            }
-            if (cal.timeInMillis <= from) cal.add(Calendar.DAY_OF_YEAR, 1)
-            return cal.timeInMillis
+            return nextDailyDueAt(minute, from, ZoneId.systemDefault())
         }
         return from + intervalMs(prefs)
+    }
+
+    internal fun nextDailyDueAt(minute: Int, from: Long, zone: ZoneId): Long {
+        val date = Instant.ofEpochMilli(from).atZone(zone).toLocalDate()
+        val time = LocalTime.of(minute / 60, minute % 60)
+        val today = date.atTime(time).atZone(zone).withLaterOffsetAtOverlap().toInstant().toEpochMilli()
+        if (today > from) return today
+        return date.plusDays(1).atTime(time).atZone(zone).withLaterOffsetAtOverlap().toInstant().toEpochMilli()
     }
 
     /** 排到指定时刻：主精确闹钟 + 省电兜底（具备精确闹钟权限时兜底延后 15 分钟，避免闹钟成功后 60 秒二次唤醒 CPU） */
@@ -671,30 +673,15 @@ object Scheduler {
     private enum class AlarmMode { EXACT, INEXACT, FAILED }
 
     private fun armAlarm(ctx: Context, delayMs: Long, at: Long): AlarmMode {
-        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return AlarmMode.FAILED
-        val pi = alarmIntent(ctx)
-        val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
-        try {
-            if (exact) {
-                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            }
-            AppLog.d(
-                ctx, "alarm",
-                "排闹钟 ${AppLog.time(at)}（" + (if (exact) "精确" else "非精确·没给闹钟权限") +
-                    "，${delayMs / 1000} 秒后）"
-            )
-            return if (exact) AlarmMode.EXACT else AlarmMode.INEXACT
-        } catch (t: Throwable) {
-            AppLog.d(ctx, "alarm", "排闹钟失败，改用非精确", t)
-            try {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                return AlarmMode.INEXACT
-            } catch (t2: Throwable) {
-                AppLog.d(ctx, "alarm", "非精确闹钟也失败", t2)
-            }
-            return AlarmMode.FAILED
+        val am = ctx.getSystemService(AlarmManager::class.java) ?: return AlarmMode.FAILED
+        return try {
+            val exact = setIdleAlarmWithFallback(am, AlarmManager.RTC_WAKEUP, at, alarmIntent(ctx))
+            val mode = if (exact) "精确" else "非精确"
+            AppLog.d(ctx, "alarm", "排闹钟 ${AppLog.time(at)}（$mode，${delayMs / 1000} 秒后）")
+            if (exact) AlarmMode.EXACT else AlarmMode.INEXACT
+        } catch (e: RuntimeException) {
+            AppLog.d(ctx, "alarm", "排闹钟失败，保留后台任务兜底", e)
+            AlarmMode.FAILED
         }
     }
 
@@ -901,4 +888,18 @@ class SwitchWorker(appContext: Context, params: WorkerParameters) : CoroutineWor
         }
         Result.success()
     }
+}
+
+// 返回实际排程模式，壁纸轮换据此决定后台兜底任务的延迟。
+internal fun setIdleAlarmWithFallback(alarm: AlarmManager, type: Int, at: Long, pending: PendingIntent): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarm.canScheduleExactAlarms()) {
+        try {
+            alarm.setExactAndAllowWhileIdle(type, at, pending)
+            return true
+        } catch (_: RuntimeException) {
+            // 精确闹钟权限可能在查询后撤回。
+        }
+    }
+    alarm.setAndAllowWhileIdle(type, at, pending)
+    return false
 }

@@ -1,6 +1,10 @@
 package com.pad8.wallpaper
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -78,6 +82,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -91,6 +96,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -106,6 +112,8 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.core.content.ContextCompat
+import java.time.LocalDate
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -408,14 +416,35 @@ fun MemoPage(
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    val calendarRepo = remember(ctx) { CalendarRepo.get(ctx) }
+    val calendarRevision by calendarRepo.revision.collectAsState()
+    val completionRevision by CalendarTodos.revision.collectAsState()
+    var todayCalendar by remember(today) { mutableStateOf<List<CalendarTodo>>(emptyList()) }
+    LaunchedEffect(today, calendarRevision, completionRevision) {
+        todayCalendar = withContext(Dispatchers.IO) { CalendarTodos.load(ctx, today) }
+    }
+    DisposableEffect(lifecycleOwner, ctx) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                today = LocalDate.now()
                 scope.launch { reloadAll() }
             }
         }
+        val clock = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                today = LocalDate.now()
+            }
+        }
+        ContextCompat.registerReceiver(ctx, clock, IntentFilter(Intent.ACTION_DATE_CHANGED).apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            ctx.unregisterReceiver(clock)
+        }
     }
 
     LaunchedEffect(actions.openTodoId) {
@@ -457,6 +486,13 @@ fun MemoPage(
         }
     }
 
+    fun toggleCalendarTodo(item: CalendarTodo) {
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { CalendarTodos.toggle(ctx, item.key) }
+            if (!saved) onShowMessage("今日行程已变化或保存失败，请重试")
+        }
+    }
+
     fun clearDoneTodos() {
         scope.launch {
             val n = withContext(Dispatchers.IO) {
@@ -476,14 +512,8 @@ fun MemoPage(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "记事",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                HubReturnButton(onClick = onReturnHub)
+                ModuleHeaderTitle("记事", Modifier.weight(1f))
+                ModuleHeaderActions(R.drawable.mascot_memo_header, onReturnHub)
             }
             Text(
                 text = "待办同步桌面小组件 · 全屏图文备忘与长图导出",
@@ -601,6 +631,9 @@ fun MemoPage(
                     modifier = Modifier
                         .weight(0.57f)
                         .fillMaxHeight(),
+                    today = today,
+                    todayCalendar = todayCalendar,
+                    onToggleCalendar = ::toggleCalendarTodo,
                     undone = undoneTodos,
                     done = doneTodos,
                     categoryNames = categoryNames,
@@ -665,6 +698,9 @@ fun MemoPage(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
+                today = today,
+                todayCalendar = todayCalendar,
+                onToggleCalendar = ::toggleCalendarTodo,
                 undone = undoneTodos,
                 done = doneTodos,
                 categoryNames = categoryNames,
@@ -799,13 +835,15 @@ fun MemoPage(
 
     if (showNewCategory) {
         var catName by remember { mutableStateOf("") }
+        var saving by remember { mutableStateOf(false) }
         AlertDialog(
-            onDismissRequest = { showNewCategory = false },
+            onDismissRequest = { if (!saving) showNewCategory = false },
             title = { Text("新建分类") },
             text = {
                 OutlinedTextField(
                     value = catName,
                     onValueChange = { catName = it },
+                    enabled = !saving,
                     singleLine = true,
                     label = { Text("分类名称") },
                     modifier = Modifier.fillMaxWidth()
@@ -813,18 +851,21 @@ fun MemoPage(
             },
             confirmButton = {
                 TextButton(
-                    enabled = catName.isNotBlank(),
+                    enabled = catName.isNotBlank() && !saving,
                     onClick = {
+                        if (saving) return@TextButton
                         val name = catName.trim()
-                        showNewCategory = false
+                        saving = true
                         scope.launch {
-                            withContext(Dispatchers.IO) { repo.createCategory(name) }
+                            val created = withContext(Dispatchers.IO) { repo.createCategory(name) }
+                            saving = false
+                            if (created != null) showNewCategory = false else onShowMessage("分类保存失败，请重试")
                         }
                     }
                 ) { Text("添加") }
             },
             dismissButton = {
-                TextButton(onClick = { showNewCategory = false }) { Text("取消") }
+                TextButton(onClick = { showNewCategory = false }, enabled = !saving) { Text("取消") }
             }
         )
     }
@@ -837,14 +878,14 @@ fun MemoPage(
             confirmButton = {
                 TextButton(onClick = {
                     pendingDeleteCat = null
-                    if (selectedCategory == cat.id) selectedCategory = ""
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            repo.deleteCategory(cat.id)
-                            val wp = TodoWidgetPrefs(ctx)
-                            if (wp.categoryId == cat.id) wp.categoryId = ""
+                        val deleted = withContext(Dispatchers.IO) {
+                            val ok = repo.deleteCategory(cat.id)
                             TodoWidgetCore.scheduleRefresh(ctx)
+                            ok
                         }
+                        if (!deleted) onShowMessage("分类未完全删除，请重试")
+                        else if (selectedCategory == cat.id) selectedCategory = ""
                     }
                 }) { Text("删除") }
             },
@@ -886,6 +927,9 @@ fun MemoPage(
 @Composable
 private fun TodoListContainer(
     modifier: Modifier,
+    today: LocalDate,
+    todayCalendar: List<CalendarTodo>,
+    onToggleCalendar: (CalendarTodo) -> Unit,
     undone: List<TodoItem>,
     done: List<TodoItem>,
     categoryNames: Map<String, String>,
@@ -898,7 +942,7 @@ private fun TodoListContainer(
         shape = RoundedCornerShape(22.dp),
         modifier = modifier.padding(bottom = 16.dp)
     ) {
-        if (undone.isEmpty() && done.isEmpty()) {
+        if (todayCalendar.isEmpty() && undone.isEmpty() && done.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("还没有待办事项", style = MaterialTheme.typography.titleMedium)
@@ -915,6 +959,23 @@ private fun TodoListContainer(
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 90.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (todayCalendar.isNotEmpty()) {
+                    item(key = "today_calendar_heading") {
+                        Text(
+                            CalendarTodos.heading(today),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    items(todayCalendar, key = { "calendar:${it.key}" }) { item ->
+                        TodoRowCard(
+                            item = item.asRow(),
+                            categoryName = item.subtitle,
+                            onToggle = { onToggleCalendar(item) },
+                            onClick = null
+                        )
+                    }
+                }
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -978,7 +1039,7 @@ private fun TodoRowCard(
     item: TodoItem,
     categoryName: String?,
     onToggle: () -> Unit,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     val prioColor = when (item.priority) {
@@ -994,7 +1055,7 @@ private fun TodoRowCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable { onClick() }
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
@@ -1390,6 +1451,12 @@ internal fun MemoEditorDialog(
     var importingImages by remember { mutableStateOf(false) }
     var exportingImg by remember { mutableStateOf(false) }
     var editorBannerMsg by remember { mutableStateOf<String?>(null) }
+    var editorViewportHeight by remember { mutableStateOf(0) }
+    val tailPadding = with(LocalDensity.current) {
+        (editorViewportHeight.toDp() / 2).coerceAtLeast(72.dp)
+    }
+    // 记账导出的明细正文清空后仍然可以继续输入。
+    val hasDetails = initial?.extraContent?.isNotEmpty() == true || extraContent.isNotEmpty()
 
     val expBgArgb = MaterialTheme.colorScheme.background.toArgb()
     val expCardArgb = MaterialTheme.colorScheme.surface.toArgb()
@@ -1716,6 +1783,7 @@ internal fun MemoEditorDialog(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
+                        .onSizeChanged { editorViewportHeight = it.height }
                         .verticalScroll(rememberScrollState()),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -1727,7 +1795,7 @@ internal fun MemoEditorDialog(
                                 start = if (wide) 36.dp else 22.dp,
                                 end = if (wide) 36.dp else 22.dp,
                                 top = if (wide) 14.dp else 8.dp,
-                                bottom = 48.dp
+                                bottom = tailPadding
                             )
                     ) {
                         // 无边框大号标题
@@ -1862,7 +1930,7 @@ internal fun MemoEditorDialog(
                                 .fillMaxWidth()
                                 .defaultMinSize(
                                     minHeight = when {
-                                        extraContent.isNotEmpty() -> 80.dp
+                                        hasDetails -> 80.dp
                                         images.isEmpty() -> 460.dp
                                         else -> 220.dp
                                     }
@@ -2029,7 +2097,7 @@ internal fun MemoEditorDialog(
                         }
 
                         // 环形图下方的大类明细正文（记账生成备忘录专属结构，同样支持自由编辑）
-                        if (extraContent.isNotEmpty()) {
+                        if (hasDetails) {
                             Spacer(Modifier.height(14.dp))
                             BasicTextField(
                                 value = extraContent,
@@ -2140,7 +2208,7 @@ fun TodoWidgetSettingsCard() {
                 color = MaterialTheme.colorScheme.primary
             )
             Text(
-                text = "长按桌面 → 小组件 →「Violet Toolbox · 待办 2×2 / 4×2 / 2×4」，点左边方框打勾沉底，点 + 直接速记。",
+                text = "长按桌面 → 小组件 → Violet Toolbox，选择 03–04 待办组件。点方框完成待办，点 + 速记。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

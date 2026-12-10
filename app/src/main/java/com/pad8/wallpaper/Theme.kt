@@ -157,18 +157,15 @@ object ThemeHolder {
 
     fun load(ctx: Context) {
         val p = Prefs(ctx)
-        accentKey = p.themeAccent
         appearance = p.themeAppearance
-        // 首次进入时，把当前颜色登记成「跟随系统」模式的颜色
-        if (appearance == "auto") p.autoAccent = p.themeAccent
+        accentKey = p.themeAccent
     }
 
-    /** 用户手动选色；只有当前是「跟随系统」时才记成该模式的颜色 */
-    fun setAccent(ctx: Context, key: String, remember: Boolean = true) {
+    fun setAccent(ctx: Context, key: String) {
+        if (appearance != "auto" || key == accentKey) return
         accentKey = key
         val p = Prefs(ctx)
-        p.themeAccent = key
-        if (remember && appearance == "auto") p.autoAccent = key
+        p.autoAccent = key
         CalendarWidgets.refreshSoon(ctx)
     }
 
@@ -181,9 +178,7 @@ object ThemeHolder {
         val p = Prefs(ctx)
         p.themeAppearance = value
         appearance = value
-        when (value) {
-            "auto" -> setAccent(ctx, p.autoAccent, remember = false)
-            else -> setAccent(ctx, "slate", remember = false)
-        }
+        accentKey = p.themeAccent
+        CalendarWidgets.refreshSoon(ctx)
     }
 }

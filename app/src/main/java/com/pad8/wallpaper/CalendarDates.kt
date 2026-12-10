@@ -18,7 +18,38 @@ internal data class LunarDay(val year: Int, val month: Int, val day: Int, val le
     }
 }
 
+internal data class CalendarDayLabels(val lunar: LunarDay?, val holiday: CalendarHoliday?) {
+    val badge: String
+        get() = when {
+            holiday?.work == true -> "班"
+            holiday?.rest == true -> "休"
+            else -> ""
+        }
+
+    val holidayCaption: String?
+        get() = listOfNotNull(holiday?.name, badge.takeIf { it.isNotEmpty() })
+            .joinToString(" ").takeIf { it.isNotEmpty() }
+
+    val cellCaption: String?
+        get() = holiday?.name ?: lunar?.let { if (it.day == 1) it.monthLabel() else it.dayLabel() }
+
+    fun detail(): String = listOfNotNull(
+        lunar?.label(),
+        holiday?.name,
+        "调休上班".takeIf { holiday?.work == true },
+        "休息".takeIf { holiday?.rest == true }
+    ).joinToString(" · ")
+}
+
 internal object CalendarDates {
+    fun labels(date: LocalDate, showLunar: Boolean, showHolidays: Boolean): CalendarDayLabels {
+        val lunar = if (showLunar || showHolidays) lunar(date) else null
+        return CalendarDayLabels(
+            lunar?.takeIf { showLunar },
+            lunar?.takeIf { showHolidays }?.let { CalendarHolidays.on(date, it) }
+        )
+    }
+
     val supportedYears = 1901..2100
     private val lunarZone = ZoneId.of("Asia/Shanghai")
     private val chinese = ThreadLocal.withInitial { ChineseCalendar(TimeZone.getTimeZone(lunarZone.id)) }

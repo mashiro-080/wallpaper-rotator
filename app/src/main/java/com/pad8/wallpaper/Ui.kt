@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -103,6 +104,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -839,9 +841,23 @@ private val HubHomeIcon: ImageVector by lazy {
     }.build()
 }
 
-/** 各模块顶部右上角的轻量「返回起始页」图标按钮 */
 @Composable
-internal fun HubReturnButton(onClick: () -> Unit) {
+internal fun ModuleHeaderTitle(title: String, modifier: Modifier = Modifier) {
+    Text(title, modifier, style = MaterialTheme.typography.headlineMedium,
+        fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+@Composable
+internal fun ModuleHeaderActions(@DrawableRes mascot: Int, onReturnHub: () -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Image(painterResource(mascot), contentDescription = null, modifier = Modifier.size(40.dp))
+        HubReturnButton(onClick = onReturnHub)
+    }
+}
+
+@Composable
+private fun HubReturnButton(onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(34.dp)
@@ -1134,14 +1150,8 @@ private fun WallpapersPage(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "壁纸轮播",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-                HubReturnButton(onClick = onReturnHub)
+                ModuleHeaderTitle("壁纸轮播", Modifier.weight(1f))
+                ModuleHeaderActions(R.drawable.mascot_wallpaper_header, onReturnHub)
             }
             Text(
                 text = (if (mode == "rand") "随机" else "顺序") + "切换 · " + scheduleLabel + " · 桌面 + 锁屏",
@@ -1731,13 +1741,8 @@ private fun SettingsPage(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "设置",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f)
-            )
-            HubReturnButton(onClick = onReturnHub)
+            ModuleHeaderTitle("设置", Modifier.weight(1f))
+            ModuleHeaderActions(R.drawable.mascot_settings_header, onReturnHub)
         }
         Spacer(Modifier.height(16.dp))
 
@@ -1804,42 +1809,44 @@ private fun SettingsPage(
 
         Spacer(Modifier.height(12.dp))
         SectionCard(title = "主题") {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                ACCENTS.forEach { a ->
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        val selected = a.key == accentKey
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(a.seed)
-                                .border(
-                                    width = if (selected) 3.dp else 0.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                    shape = CircleShape
-                                )
-                                .clickable { onAccent(a.key) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (selected) {
-                                Text(
-                                    "✓",
-                                    color = if (a.seed.red * 0.299f + a.seed.green * 0.587f + a.seed.blue * 0.114f > 0.55f)
-                                        Color(0xFF1B1B1F) else Color.White,
-                                    fontSize = 18.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+            if (appearance == "auto") {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    ACCENTS.forEach { a ->
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            val selected = a.key == accentKey
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(CircleShape)
+                                    .background(a.seed)
+                                    .border(
+                                        width = if (selected) 3.dp else 0.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { onAccent(a.key) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Text(
+                                        "✓",
+                                        color = if (a.seed.red * 0.299f + a.seed.green * 0.587f + a.seed.blue * 0.114f > 0.55f)
+                                            Color(0xFF1B1B1F) else Color.White,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = a.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = a.name,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }
@@ -1858,9 +1865,9 @@ private fun SettingsPage(
             }
             Text(
                 text = if (appearance == "auto") {
-                    "浅色 / 深色固定使用石墨色；切回这里会恢复你在本模式下上次用的颜色。"
+                    "跟随系统时会记住这里选择的强调色。"
                 } else {
-                    "当前用石墨色；切回「跟随系统」会恢复你在那个模式下上次用的颜色。"
+                    "浅色和深色使用石墨色。切回跟随系统会恢复之前的强调色。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -2073,6 +2080,9 @@ private fun SettingsPage(
         TodoWidgetSettingsCard()
 
         Spacer(Modifier.height(12.dp))
+        CalendarWidgetSettingsCard()
+
+        Spacer(Modifier.height(12.dp))
         MemoBackupSettingsCard(onShowMessage = onShowMessage)
 
         Spacer(Modifier.height(12.dp))
@@ -2080,7 +2090,7 @@ private fun SettingsPage(
 
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "小组件：长按桌面空白处 → 小组件 → Violet Toolbox · 壁纸 / 壁纸纯净 / 待办 2×2 / 4×2 / 2×4",
+            text = "长按桌面空白处 → 小组件 → Violet Toolbox。壁纸 01–02，待办 03–04，日历 05–11。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2106,6 +2116,67 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
             )
             content()
         }
+    }
+}
+
+@Composable
+private fun CalendarWidgetSettingsCard() {
+    val ctx = LocalContext.current.applicationContext
+    val prefs = remember(ctx) { CalendarPrefs(ctx) }
+    var background by remember(prefs) { mutableStateOf(prefs.widgetBackground) }
+    var tapAction by remember(prefs) { mutableStateOf(prefs.widgetTapAction) }
+    SectionCard("日历小组件") {
+        Text(
+            "统一设置桌面日历小组件的背景，包含倒计时。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CalendarWidgetBackground.entries.forEach { style ->
+                FilterChip(
+                    selected = background == style,
+                    onClick = {
+                        if (style != background) {
+                            prefs.widgetBackground = style
+                            background = style
+                            CalendarWidgets.refreshSoon(ctx)
+                        }
+                    },
+                    label = { Text(style.label) },
+                    colors = chipColors()
+                )
+            }
+        }
+        HorizontalDivider()
+        Text("点击日期时", style = MaterialTheme.typography.bodyMedium)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CalendarWidgetTapAction.entries.forEach { action ->
+                FilterChip(
+                    selected = tapAction == action,
+                    onClick = {
+                        if (action != tapAction) {
+                            prefs.widgetTapAction = action
+                            tapAction = action
+                            CalendarWidgets.refreshSoon(ctx)
+                        }
+                    },
+                    label = { Text(action.label) },
+                    colors = chipColors()
+                )
+            }
+        }
+        Text(
+            if (tapAction == CalendarWidgetTapAction.QUICK_ADD) "直接在桌面打开所选日期的事项编辑窗口。"
+            else "打开应用并跳转到所选日期。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

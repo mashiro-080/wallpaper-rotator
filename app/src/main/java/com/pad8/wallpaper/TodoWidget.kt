@@ -88,15 +88,20 @@ object TodoWidgetCore {
 
     const val ACTION_TOGGLE = "com.pad8.wallpaper.TODO_WIDGET_TOGGLE"
     const val EXTRA_TODO_ID = "todo_id"
+    const val EXTRA_CALENDAR_TODO = "calendar_todo_key"
     const val EXTRA_WIDGET_ID = "todo_widget_id"
     const val EXTRA_WIDGET_DP_W = "todo_widget_dp_w"
     const val EXTRA_WIDGET_DP_H = "todo_widget_dp_h"
 
     private val allProviders: List<Triple<Class<out AppWidgetProvider>, Int, Int>> = listOf(
         Triple(TodoWidgetSmallProvider::class.java, 160, 160),
-        Triple(TodoWidgetWideProvider::class.java, 340, 160),
         Triple(TodoWidget2x4Provider::class.java, 160, 450)
     )
+
+    internal fun hasWidgets(ctx: Context, manager: AppWidgetManager): Boolean =
+        allProviders.any { (provider, _, _) -> manager.getAppWidgetIds(ComponentName(ctx, provider)).isNotEmpty() }
+
+    internal data class Row(val item: TodoItem, val calendarSubtitle: String? = null)
 
     private val bgCache = ConcurrentHashMap<String, Bitmap>()
     private val subDateFmt = ThreadLocal.withInitial { SimpleDateFormat("M/d HH:mm", Locale.CHINA) }
@@ -223,7 +228,8 @@ object TodoWidgetCore {
     }
 
     /** 构造单行待办 RemoteViews（Android 12+ 直推与低版本 Factory 共用） */
-    fun buildRowRemoteViews(ctx: Context, item: TodoItem, lightText: Boolean): RemoteViews {
+    internal fun buildRowRemoteViews(ctx: Context, row: Row, lightText: Boolean): RemoteViews {
+        val (item, calendarSubtitle) = row
         val rv = RemoteViews(ctx.packageName, R.layout.widget_todo_item)
         rv.setImageViewResource(R.id.todo_row_check, checkboxResId(item.done, item.priority, lightText))
 
@@ -244,6 +250,7 @@ object TodoWidgetCore {
         rv.setTextColor(R.id.todo_row_title, titleColor)
 
         val subParts = mutableListOf<String>()
+        if (calendarSubtitle != null) subParts.add(calendarSubtitle)
         if (item.pinned && !item.done) subParts.add("置顶")
         if (item.dueAt > 0L && !item.done) {
             subDateFmt.get()?.format(Date(item.dueAt))?.let { subParts.add(it) }
@@ -260,7 +267,7 @@ object TodoWidgetCore {
         }
 
         // 仅给 40x40dp 叶子方框绑定点击，携带精准 todo_id；文字区不绑任何点击
-        val fillIn = Intent().putExtra(EXTRA_TODO_ID, item.id)
+        val fillIn = Intent().putExtra(if (calendarSubtitle == null) EXTRA_TODO_ID else EXTRA_CALENDAR_TODO, item.id)
         rv.setOnClickFillInIntent(R.id.todo_row_check, fillIn)
         return rv
     }
@@ -297,8 +304,11 @@ object TodoWidgetCore {
         val catId = if (catName != null) rawCatId else ""
         val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
         val displayList = if (wPrefs.hideCompleted && frozen == null) byCat.filterNot { it.done } else byCat
-        val undoneCount = byCat.count { !it.done }
+        val manualUndone = byCat.count { !it.done }
 
+        val day = java.time.LocalDate.now()
+        val calendar = CalendarTodos.load(ctx, day)
+        val calendarRows = calendarRows(calendar, wPrefs.hideCompleted)
         val (dpW, dpH) = widgetSizeDp(ctx, mgr, id, defW, defH)
         val compact = dpW < 185
 
@@ -306,7 +316,11 @@ object TodoWidgetCore {
         val titleColor = if (lightText) Color.WHITE else Color.parseColor("#1B1B1F")
         val subColor = if (lightText) Color.parseColor("#CCFFFFFF") else Color.parseColor("#B01B1F2A")
 
+        val undoneCount = manualUndone + calendar.count { !it.done }
         val views = RemoteViews(ctx.packageName, R.layout.widget_todo)
+        views.setTextViewText(R.id.todo_widget_calendar_today, CalendarTodos.heading(day, compact))
+        views.setTextColor(R.id.todo_widget_calendar_today, subColor)
+        views.setViewVisibility(R.id.todo_widget_calendar_today, if (calendarRows.isEmpty()) View.GONE else View.VISIBLE)
         views.setTextViewText(R.id.todo_widget_title, catName ?: if (compact) "待办" else "待办事项")
         views.setTextColor(R.id.todo_widget_title, titleColor)
         views.setTextViewText(R.id.todo_widget_count, if (compact) "$undoneCount" else "$undoneCount 未完成")
@@ -352,8 +366,8 @@ object TodoWidgetCore {
             val builder = RemoteViews.RemoteCollectionItems.Builder()
                 .setHasStableIds(false)
                 .setViewTypeCount(1)
-            displayList.forEachIndexed { index, item ->
-                builder.addItem(index.toLong(), buildRowRemoteViews(ctx, item, lightText))
+            (calendarRows + displayList.map { Row(it) }).forEachIndexed { index, row ->
+                builder.addItem(index.toLong(), buildRowRemoteViews(ctx, row, lightText))
             }
             views.setRemoteAdapter(R.id.todo_widget_list, builder.build())
         } else {
@@ -368,6 +382,9 @@ object TodoWidgetCore {
 
         mgr.updateAppWidget(id, views)
     }
+
+    internal fun calendarRows(calendar: List<CalendarTodo>, hideCompleted: Boolean): List<Row> =
+        calendar.filterNot { hideCompleted && it.done }.map { Row(it.asRow(), it.subtitle) }
 
     /** 获取当前屏幕物理分辨率（考虑横竖屏） */
     internal fun screenSizePx(ctx: Context): Pair<Int, Int> {
@@ -684,6 +701,7 @@ open class BaseTodoWidgetProvider(
 ) : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         val app = context.applicationContext
+        CalendarWidgets.refreshSoon(app)
         val pending = goAsync()
         TodoWidgetCore.executor.execute {
             try {
@@ -711,6 +729,8 @@ open class BaseTodoWidgetProvider(
         }
     }
 
+    override fun onDisabled(context: Context) = CalendarWidgets.refreshSoon(context)
+
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         val wp = TodoWidgetPrefs(context)
         appWidgetIds.forEach { wp.removeWidgetRect(it) }
@@ -719,9 +739,6 @@ open class BaseTodoWidgetProvider(
 
 /** 小号方卡（2×2） */
 class TodoWidgetSmallProvider : BaseTodoWidgetProvider(160, 160)
-
-/** 横条中卡（4×2） */
-class TodoWidgetWideProvider : BaseTodoWidgetProvider(340, 160)
 
 /** 竖长侧栏（2×4） */
 class TodoWidget2x4Provider : BaseTodoWidgetProvider(160, 450)
@@ -733,7 +750,7 @@ class TodoWidgetService : RemoteViewsService() {
 
 private class TodoRemoteViewsFactory(private val ctx: Context) : RemoteViewsService.RemoteViewsFactory {
 
-    private var items: List<TodoItem> = emptyList()
+    private var items: List<TodoWidgetCore.Row> = emptyList()
     private var lightText: Boolean = true
 
     override fun onCreate() {}
@@ -746,7 +763,9 @@ private class TodoRemoteViewsFactory(private val ctx: Context) : RemoteViewsServ
         val catId = if (rawCatId.isNotEmpty() && repo.loadCategories().any { it.id == rawCatId }) rawCatId else ""
         val all = repo.loadTodos()
         val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
-        items = if (wPrefs.hideCompleted) byCat.filterNot { it.done } else byCat
+        val calendar = CalendarTodos.load(ctx, java.time.LocalDate.now())
+        val manual = if (wPrefs.hideCompleted) byCat.filterNot { it.done } else byCat
+        items = TodoWidgetCore.calendarRows(calendar, wPrefs.hideCompleted) + manual.map { TodoWidgetCore.Row(it) }
     }
 
     override fun onDestroy() {
@@ -770,12 +789,18 @@ private class TodoRemoteViewsFactory(private val ctx: Context) : RemoteViewsServ
 class TodoWidgetActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != TodoWidgetCore.ACTION_TOGGLE) return
-        val todoId = intent.getStringExtra(TodoWidgetCore.EXTRA_TODO_ID) ?: return
+        val calendarKey = intent.getStringExtra(TodoWidgetCore.EXTRA_CALENDAR_TODO)
+        val todoId = intent.getStringExtra(TodoWidgetCore.EXTRA_TODO_ID)
+        if (todoId == null && calendarKey == null) return
         val app = context.applicationContext
         val pending = goAsync()
         TodoWidgetCore.executor.execute {
             try {
-                TodoWidgetCore.toggleWithTransition(app, todoId)
+                if (calendarKey != null) {
+                    if (!CalendarTodos.toggle(app, calendarKey)) TodoWidgetCore.scheduleFastRefresh(app)
+                } else if (todoId != null) {
+                    TodoWidgetCore.toggleWithTransition(app, todoId)
+                }
             } catch (t: Throwable) {
                 AppLog.d(app, "todo_widget", "桌面勾选待办失败", t)
             } finally {

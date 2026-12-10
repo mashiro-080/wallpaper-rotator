@@ -5,32 +5,54 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
+import android.content.res.Configuration
 import androidx.core.content.ContextCompat
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DateRange
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -41,19 +63,54 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.UUID
 
 internal fun formatCalendarMinute(minute: Int): String =
     String.format(Locale.ROOT, "%02d:%02d", minute / 60, minute % 60)
 
 private val dateTitle = DateTimeFormatter.ofPattern("M 月 d 日 · EEEE", Locale.CHINA)
+private val monthAndDay = DateTimeFormatter.ofPattern("M 月 d 日", Locale.CHINA)
 private val wholeDate = DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日", Locale.CHINA)
 private val weekday = "一二三四五六日"
 
-@OptIn(ExperimentalMaterial3Api::class)
+private data class CalendarLayout(val twoPane: Boolean, val spacious: Boolean, val dayHeight: Dp)
+
+private fun calendarLayout(tablet: Boolean, landscape: Boolean, wide: Boolean, width: Dp, height: Dp): CalendarLayout {
+    // 使用导航栏扣除后的实际内容宽度，分屏时两栏放不下就回到单列。
+    val twoPane = if (tablet) landscape && width >= 780.dp else wide
+    val spacious = twoPane || tablet && width >= 560.dp
+    val dayHeight = when {
+        // 为标题、日期控制和星期标题留出空间，再按最多六周分配剩余高度。
+        tablet && twoPane -> ((height - 240.dp) / 6).coerceIn(48.dp, 72.dp)
+        spacious -> 58.dp
+        else -> 44.dp
+    }
+    return CalendarLayout(twoPane, spacious, dayHeight)
+}
+
 @Composable
 internal fun CalendarPage(
     wide: Boolean,
+    openRequest: CalendarOpenRequest?,
+    onOpenHandled: () -> Unit,
+    onReturnHub: () -> Unit,
+    onOpenTodo: (String) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val config = LocalConfiguration.current
+    val tablet = config.smallestScreenWidthDp >= 600
+    val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        CalendarPageContent(
+            calendarLayout(tablet, landscape, wide, maxWidth, maxHeight),
+            openRequest, onOpenHandled, onReturnHub, onOpenTodo, onShowMessage
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CalendarPageContent(
+    layout: CalendarLayout,
     openRequest: CalendarOpenRequest?,
     onOpenHandled: () -> Unit,
     onReturnHub: () -> Unit,
@@ -90,6 +147,9 @@ internal fun CalendarPage(
     var options by remember { mutableStateOf(false) }
     var browseDate by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<CalendarItem?>(null) }
+    val editItem = editing
+    var editDraft by remember(editItem) { mutableStateOf(editItem) }
+    val editorScroll = key(editItem?.id) { rememberScrollState() }
     var saving by remember { mutableStateOf(false) }
     var items by remember { mutableStateOf<List<CalendarItem>?>(null) }
     var todos by remember { mutableStateOf<Map<LocalDate, List<TodoItem>>>(emptyMap()) }
@@ -102,7 +162,7 @@ internal fun CalendarPage(
     fun openNew(date: LocalDate) {
         if (saving) return
         selectedDay = date.toEpochDay()
-        editing = CalendarItem(UUID.randomUUID().toString(), "", CalendarKind.EVENT, date, false, false, null, 540)
+        editing = newCalendarDraft(date)
     }
 
     LaunchedEffect(openRequest) {
@@ -121,14 +181,11 @@ internal fun CalendarPage(
         } else emptyMap()
     }
     val grid = remember(month) { CalendarDates.monthGrid(month) }
-    val occurrences = remember(items, month, selected) {
-        CalendarOccurrences.between(items.orEmpty(), grid.first(), maxOf(grid.last(), selected.plusDays(31)))
+    val occurrences = remember(items, month) {
+        CalendarOccurrences.between(items.orEmpty(), grid.first(), grid.last())
     }
     val todaysEvents = remember(occurrences, selected) { occurrences.filter { it.date == selected } }
     val marks = remember(occurrences, todos) { occurrences.mapTo(HashSet(todos.keys)) { it.date } }
-    val next = occurrences.firstOrNull { it.date > selected }
-    val nextTodo = todos.entries.filter { it.key > selected }.minByOrNull { it.key }
-    val upcomingTodo = nextTodo?.takeIf { next == null || it.key < next.date }
 
     fun save(item: CalendarItem) {
         if (saving) return
@@ -139,11 +196,9 @@ internal fun CalendarPage(
             if (saved) {
                 if (editing?.date != item.date || editing?.title.isNullOrBlank()) selectedDay = item.date.toEpochDay()
                 editing = null
-                val notify = item.reminder != null
-                if (notify && !item.annual && item.reminderAt(item.date, zone)?.let { it <= System.currentTimeMillis() } == true) {
+                if (item.reminderExpired(zone)) {
                     onShowMessage("事项已保存，所选提醒时间已过")
-                } else if (notify && Build.VERSION.SDK_INT >= 33 &&
-                    app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                } else if (app.needsCalendarNotificationPermission(item)) {
                     permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             } else onShowMessage("日历事项保存失败，请重试")
@@ -161,44 +216,53 @@ internal fun CalendarPage(
     }
 
     fun go(day: LocalDate) {
-        if (!saving && day.year in CalendarDates.supportedYears) selectedDay = day.toEpochDay()
+        if (saving || day.year !in CalendarDates.supportedYears) return
+        selectedDay = day.toEpochDay()
+        editing = null
     }
 
-    BackHandler(enabled = wide && editing != null && !saving) { editing = null }
-    Column(Modifier.fillMaxSize().padding(horizontal = if (wide) 20.dp else 12.dp)) {
-        Surface(
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+    fun moveMonth(offset: Long) = go(selected.plusMonths(offset))
+
+    BackHandler(enabled = layout.twoPane && editItem != null && !saving) { editing = null }
+    val maxContentWidth = when {
+        layout.twoPane -> 1300.dp
+        layout.spacious -> 760.dp
+        else -> Dp.Infinity
+    }
+    Column(Modifier.widthIn(max = maxContentWidth).fillMaxSize().padding(horizontal = if (layout.spacious) 20.dp else 12.dp)) {
+        val headerInset = if (layout.spacious) 0.dp else 8.dp
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = headerInset).padding(top = if (layout.twoPane) 16.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(Modifier.padding(start = 6.dp, end = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                CalendarArrow("‹", "返回首页", onReturnHub)
-                Text("日历", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1, fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer)
-                FilterChip(holidays, {
-                    holidays = !holidays
-                    prefs.showHolidays = holidays
-                    CalendarWidgets.refreshSoon(app)
-                }, { Text("节假日") })
-                Spacer(Modifier.width(5.dp))
-                FilterChip(lunar, {
-                    lunar = !lunar
-                    prefs.showLunar = lunar
-                    CalendarWidgets.refreshSoon(app)
-                }, { Text("农历") })
-                Box {
-                    TextButton(onClick = { options = true }, modifier = Modifier.width(35.dp), contentPadding = PaddingValues(0.dp)) { Text("⋯", Modifier.semantics { contentDescription = "日历选项" }) }
-                    DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
-                        DropdownMenuItem(text = { Text(if (showTodos) "隐藏到期待办" else "显示到期待办") }, onClick = {
-                            showTodos = !showTodos
-                            prefs.showTodos = showTodos
-                            options = false
-                            CalendarWidgets.refreshSoon(app)
-                        })
-                    }
+            ModuleHeaderTitle("日历", Modifier.weight(1f))
+            ModuleHeaderActions(R.drawable.mascot_calendar, onReturnHub)
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = headerInset).padding(bottom = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(holidays, {
+                holidays = !holidays
+                prefs.showHolidays = holidays
+            }, { Text("节假日") })
+            FilterChip(lunar, {
+                lunar = !lunar
+                prefs.showLunar = lunar
+            }, { Text("农历") })
+            Box {
+                TextButton(onClick = { options = true }, modifier = Modifier.width(36.dp),
+                    contentPadding = PaddingValues(0.dp)) {
+                    Text("⋯", Modifier.semantics { contentDescription = "日历选项" })
                 }
-                Image(painterResource(R.drawable.mascot_calendar), "月相历书看板娘", Modifier.size(44.dp))
+                DropdownMenu(expanded = options, onDismissRequest = { options = false }) {
+                    DropdownMenuItem(text = { Text(if (showTodos) "隐藏到期待办" else "显示到期待办") }, onClick = {
+                        showTodos = !showTodos
+                        prefs.showTodos = showTodos
+                        options = false
+                    })
+                }
             }
         }
         val monthView: @Composable () -> Unit = {
@@ -208,11 +272,42 @@ internal fun CalendarPage(
                         contentPadding = PaddingValues(start = 0.dp, end = 4.dp)) {
                         Text("${month.year} 年 ${month.monthValue} 月", style = MaterialTheme.typography.titleMedium, maxLines = 1)
                     }
-                    CalendarArrow("‹", "上个月") { go(selected.minusMonths(1)) }
-                    CalendarArrow("›", "下个月") { go(selected.plusMonths(1)) }
+                    CalendarArrow("‹", "上个月") { moveMonth(-1) }
+                    CalendarArrow("›", "下个月") { moveMonth(1) }
                     TextButton(onClick = { go(today) }) { Text("今天") }
                 }
-                MonthCells(grid, selected, month, lunar, holidays, marks, wide, onDay = ::openNew)
+                AnimatedContent(
+                    targetState = month,
+                    modifier = Modifier.fillMaxWidth().clipToBounds().pointerInput(selectedDay, saving) {
+                        if (saving) return@pointerInput
+                        val threshold = 42.dp.toPx()
+                        var displacement = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { displacement = 0f },
+                            onDragEnd = {
+                                when {
+                                    displacement <= -threshold -> moveMonth(1)
+                                    displacement >= threshold -> moveMonth(-1)
+                                }
+                            },
+                            onHorizontalDrag = { _, distance -> displacement += distance }
+                        )
+                    },
+                    transitionSpec = {
+                        when (targetState) {
+                            initialState.plusMonths(1) -> slideIntoContainer(SlideDirection.Left, tween(200)) togetherWith
+                                slideOutOfContainer(SlideDirection.Left, tween(200))
+                            initialState.minusMonths(1) -> slideIntoContainer(SlideDirection.Right, tween(200)) togetherWith
+                                slideOutOfContainer(SlideDirection.Right, tween(200))
+                            else -> EnterTransition.None togetherWith ExitTransition.None
+                        }
+                    },
+                    label = "月历翻页"
+                ) { displayedMonth ->
+                    val displayedGrid = remember(displayedMonth) { CalendarDates.monthGrid(displayedMonth) }
+                    MonthCells(displayedGrid, selected, displayedMonth, lunar, holidays, marks, layout.spacious,
+                        dayHeight = layout.dayHeight, enabled = displayedMonth == month && !saving, onDay = ::go)
+                }
                 if (holidays && month.year !in 2025..2027) {
                     Text("该年仅显示节日名称", style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -228,15 +323,8 @@ internal fun CalendarPage(
                     FilledTonalButton(onClick = { openNew(selected) }, contentPadding = PaddingValues(horizontal = 10.dp)) { Text("＋ 添加") }
                 }
                 if (lunar || holidays) {
-                    val lunarDay = CalendarDates.lunar(selected)
-                    val holiday = if (holidays) CalendarHolidays.on(selected, lunarDay) else null
-                    val badges = listOfNotNull(
-                        lunarDay.label().takeIf { lunar },
-                        holiday?.name,
-                        "调休上班".takeIf { holiday?.work == true },
-                        "休息".takeIf { holiday?.rest == true }
-                    )
-                    if (badges.isNotEmpty()) Text(badges.joinToString(" · "), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    val detail = remember(selected, lunar, holidays) { CalendarDates.labels(selected, lunar, holidays).detail() }
+                    if (detail.isNotEmpty()) Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
                 HorizontalDivider()
                 if (todaysEvents.isEmpty()) Text("当天没有日历事项", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -265,41 +353,36 @@ internal fun CalendarPage(
                         }
                     }
                 }
-                if (wide && (next != null || upcomingTodo != null)) {
-                    HorizontalDivider()
-                    Text("下一项", style = MaterialTheme.typography.labelLarge)
-                    if (upcomingTodo != null) {
-                        TextButton(onClick = { go(upcomingTodo.key) }) { Text("${upcomingTodo.key.format(dateTitle)} · ${upcomingTodo.value.first().title}") }
-                    } else if (next != null) {
-                        TextButton(onClick = { go(next.date) }) { Text("${next.date.format(dateTitle)} · ${next.item.title}") }
-                    }
-                }
             }
         }
         val editView: @Composable (CalendarItem) -> Unit = { item ->
             key(item.id) {
-                CalendarEditor(item, saving, { editing = null }, ::save, ::delete)
+                CalendarEditor(item, editDraft ?: item, { editDraft = it }, saving, { editing = null }, ::save, ::delete)
             }
         }
-        if (wide) {
+        val stackedScroll = rememberScrollState()
+        val monthScroll = rememberScrollState()
+        val agendaScroll = rememberScrollState()
+        if (layout.twoPane) {
             Row(Modifier.fillMaxSize().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Column(Modifier.weight(1.55f).verticalScroll(rememberScrollState())) { monthView() }
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                    editing?.let { editView(it) } ?: agenda()
+                Column(Modifier.weight(1.55f).verticalScroll(monthScroll)) { monthView() }
+                Column(Modifier.weight(1f).verticalScroll(if (editItem != null) editorScroll else agendaScroll)) {
+                    if (editItem != null) editView(editItem) else agenda()
                 }
             }
         } else {
-            Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 12.dp),
+            Column(Modifier.verticalScroll(stackedScroll).padding(bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 monthView()
-                Text("点日期快速添加", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("左右滑动切换月份", style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 agenda()
             }
-            editing?.let { item ->
+            if (editItem != null) {
                 val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                 ModalBottomSheet(onDismissRequest = { if (!saving) editing = null }, sheetState = sheet) {
-                    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
-                        editView(item)
+                    Column(Modifier.verticalScroll(editorScroll).padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+                        editView(editItem)
                     }
                 }
             }
@@ -329,37 +412,31 @@ private fun CalendarArrow(symbol: String, description: String, onClick: () -> Un
 private fun MonthCells(
     days: List<LocalDate>, selected: LocalDate, month: YearMonth,
     showLunar: Boolean, showHolidays: Boolean, marks: Set<LocalDate>,
-    wide: Boolean, lunarPrimary: Boolean = false, onDay: (LocalDate) -> Unit
-) {
+    spacious: Boolean, lunarPrimary: Boolean = false, dayHeight: Dp = 44.dp, enabled: Boolean = true,
+    onDay: (LocalDate) -> Unit
+) = Column(Modifier.fillMaxWidth()) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth()) {
         weekday.forEach { label ->
             Box(Modifier.weight(1f).height(22.dp), contentAlignment = Alignment.Center) {
-                Text(label.toString(), color = colors.onSurfaceVariant, fontSize = 11.sp)
+                Text(label.toString(), color = colors.onSurfaceVariant, fontSize = if (spacious) 13.sp else 11.sp)
             }
         }
     }
     days.chunked(7).forEach { week ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             week.forEach { day ->
-                val lunar = if (showLunar || showHolidays || lunarPrimary) remember(day) { CalendarDates.lunar(day) } else null
-                val holiday = if (showHolidays && lunar != null) remember(day) { CalendarHolidays.on(day, lunar) } else null
+                val labels = remember(day, showLunar, showHolidays, lunarPrimary) {
+                    CalendarDates.labels(day, showLunar || lunarPrimary, showHolidays)
+                }
+                val (lunar, holiday) = labels
                 val isSelected = selected == day
                 val thisMonth = if (lunarPrimary && lunar != null) {
                     val a = remember(selected) { CalendarDates.lunar(selected) }
                     a.month == lunar.month && a.leap == lunar.leap && a.year == lunar.year
                 } else day.month == month.month
-                val marker = when {
-                    holiday?.work == true -> "班"
-                    holiday?.rest == true -> "休"
-                    else -> ""
-                }
-                val secondary = when {
-                    lunarPrimary -> "${day.monthValue}/${day.dayOfMonth}"
-                    holiday?.name != null -> holiday.name
-                    showLunar && lunar != null -> if (lunar.day == 1) lunar.monthLabel() else lunar.dayLabel()
-                    else -> null
-                }
+                val marker = labels.badge
+                val secondary = if (lunarPrimary) "${day.monthValue}/${day.dayOfMonth}" else labels.cellCaption
                 val fill = when {
                     isSelected -> colors.primaryContainer
                     holiday?.rest == true -> colors.errorContainer.copy(alpha = 0.32f)
@@ -371,21 +448,22 @@ private fun MonthCells(
                     holiday?.rest == true -> colors.error
                     else -> colors.onSurface
                 }
-                Box(Modifier.weight(1f).height(if (wide) 58.dp else 44.dp)
+                Box(Modifier.weight(1f).height(dayHeight)
                     .clip(RoundedCornerShape(8.dp)).background(fill)
-                    .clickable(enabled = day.year in CalendarDates.supportedYears) { onDay(day) }
+                    .clickable(enabled = enabled && day.year in CalendarDates.supportedYears) { onDay(day) }
                     .semantics { contentDescription = day.format(wholeDate) + (secondary?.let { " $it" } ?: "") + if (day in marks) " 有事项" else "" },
                     contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                         Text(if (lunarPrimary) lunar?.dayLabel().orEmpty() else day.dayOfMonth.toString(),
                             color = emphasis, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1, fontSize = if (lunarPrimary) 12.sp else if (wide) 17.sp else 14.sp, lineHeight = 18.sp)
+                            maxLines = 1, fontSize = if (lunarPrimary) 12.sp else if (spacious) 17.sp else 14.sp, lineHeight = 18.sp)
                         if (secondary != null) Text(secondary, color = emphasis, maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, fontSize = 9.sp, lineHeight = 11.sp)
+                            overflow = TextOverflow.Ellipsis, fontSize = if (spacious) 11.sp else 9.sp,
+                            lineHeight = if (spacious) 13.sp else 11.sp)
                         if (day in marks) Box(Modifier.padding(top = 1.dp).size(4.dp).clip(CircleShape).background(colors.primary))
                     }
                     if (marker.isNotEmpty()) Text(marker, Modifier.align(Alignment.TopEnd).padding(end = 2.dp),
-                        fontSize = 8.sp, color = if (holiday?.work == true) colors.tertiary else colors.error)
+                        fontSize = if (spacious) 10.sp else 8.sp, color = if (holiday?.work == true) colors.tertiary else colors.error)
                 }
             }
         }
@@ -394,79 +472,185 @@ private fun MonthCells(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CalendarEditor(initial: CalendarItem, saving: Boolean, onClose: () -> Unit,
-    onSave: (CalendarItem) -> Unit, onDelete: (CalendarItem) -> Unit) {
-    val existing = initial.title.isNotBlank()
-    var draft by remember { mutableStateOf(initial) }
+internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftChange: (CalendarItem) -> Unit,
+    saving: Boolean, onClose: () -> Unit, onSave: (CalendarItem) -> Unit,
+    onDelete: ((CalendarItem) -> Unit)? = null, showViewDay: Boolean = true) {
+    val existing = onDelete != null && initial.title.isNotBlank()
     var datePicker by remember { mutableStateOf(false) }
     var timePicker by remember { mutableStateOf(false) }
     var reminderTime by remember { mutableStateOf(false) }
     var reminderMenu by remember { mutableStateOf(false) }
     var deleteDialog by remember { mutableStateOf(false) }
-    CalendarCard {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (existing) "编辑事项" else "添加事项", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = onClose, enabled = !saving) { Text("关闭") }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            CalendarKind.entries.forEach { kind ->
-                FilterChip(draft.kind == kind, {
-                    if (draft.kind != kind) draft = draft.copy(kind = kind, minute = null, annual = kind != CalendarKind.EVENT,
-                        reminder = 540)
-                }, { Text(kind.label) }, enabled = !saving)
-            }
-        }
-        OutlinedTextField(draft.title, { draft = draft.copy(title = it.take(160)) },
-            Modifier.fillMaxWidth(), enabled = !saving, singleLine = true, label = { Text("标题") })
-        val dateLabel = if (draft.lunar) "农历 ${CalendarDates.lunar(draft.date).label()} · ${draft.date.format(wholeDate)}"
-            else draft.date.format(wholeDate)
-        EditorRow("日期", dateLabel, !saving) { datePicker = true }
-        if (draft.kind == CalendarKind.EVENT) {
-            EditorRow("时间", draft.minute?.let(::formatCalendarMinute) ?: "全天", !saving) { timePicker = true }
-        } else {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(if (draft.lunar) "每年按农历重复" else "每年按公历重复")
-                Switch(checked = draft.annual, onCheckedChange = { draft = draft.copy(annual = it) }, enabled = !saving)
-            }
-        }
-        Box {
-            val label = when {
-                draft.reminder == null -> "不提醒"
-                draft.minute == null -> "当天 ${formatCalendarMinute(draft.reminder!!)}"
-                draft.reminder == 0 -> "准时"
-                else -> "提前 ${draft.reminder} 分钟"
-            }
-            EditorRow("通知提醒", label, !saving) { reminderMenu = true }
-            DropdownMenu(reminderMenu, { reminderMenu = false }) {
-                DropdownMenuItem(text = { Text("不提醒") }, onClick = {
-                    draft = draft.copy(reminder = null)
-                    reminderMenu = false
-                })
-                if (draft.kind == CalendarKind.EVENT && draft.minute != null) {
-                    listOf(0, 5, 15, 30, 60, 1440).forEach { minutes ->
-                        DropdownMenuItem(text = { Text(if (minutes == 0) "准时" else "提前 $minutes 分钟") }, onClick = {
-                            draft = draft.copy(reminder = minutes)
-                            reminderMenu = false
-                        })
+    val colors = MaterialTheme.colorScheme
+    val text = MaterialTheme.typography
+    val canSave = !saving && draft.title.isNotBlank()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = colors.surfaceContainerLow
+    ) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(16.dp)) {
+            val wide = maxWidth >= 390.dp && LocalDensity.current.fontScale <= 1.2f
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (existing) "编辑事项" else "添加事项",
+                        Modifier.weight(1f),
+                        style = text.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FilledTonalIconButton(
+                        onClick = onClose,
+                        enabled = !saving,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Outlined.Close, contentDescription = "关闭")
+                    }
+                }
+                CalendarEditorDateCard(draft, enabled = !saving) { datePicker = true }
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(colors.surfaceContainerHigh).selectableGroup().padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    CalendarKind.entries.forEach { kind ->
+                        val selected = draft.kind == kind
+                        Box(
+                            Modifier.weight(1f).heightIn(min = 40.dp).clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) colors.primaryContainer else Color.Transparent)
+                                .selectable(selected, enabled = !saving, role = Role.RadioButton) {
+                                    if (!selected) onDraftChange(draft.copy(
+                                        kind = kind,
+                                        minute = null,
+                                        annual = kind != CalendarKind.EVENT,
+                                        reminder = 540
+                                    ))
+                                }
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                kind.label, style = text.labelLarge,
+                                color = if (selected) colors.onPrimaryContainer else colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                TextField(
+                    value = draft.title,
+                    onValueChange = { onDraftChange(draft.copy(title = it.take(160))) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !saving,
+                    singleLine = true,
+                    label = { Text("标题") },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = colors.surfaceContainerHigh,
+                        unfocusedContainerColor = colors.surfaceContainerHigh,
+                        disabledContainerColor = colors.surfaceContainerHigh,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    )
+                )
+                val reminder: @Composable () -> Unit = {
+                    Box {
+                        val label = when {
+                            draft.reminder == null -> "不提醒"
+                            draft.minute == null -> "当天 ${formatCalendarMinute(draft.reminder)}"
+                            draft.reminder == 0 -> "准时"
+                            else -> "提前 ${draft.reminder} 分钟"
+                        }
+                        CalendarEditorValue("通知提醒", label, !saving, icon = {
+                            Icon(Icons.Outlined.Notifications, null, Modifier.size(18.dp))
+                        }) { reminderMenu = true }
+                        DropdownMenu(reminderMenu, { reminderMenu = false }) {
+                            DropdownMenuItem(text = { Text("不提醒") }, onClick = {
+                                onDraftChange(draft.copy(reminder = null))
+                                reminderMenu = false
+                            })
+                            if (draft.kind == CalendarKind.EVENT && draft.minute != null) {
+                                listOf(0, 5, 15, 30, 60, 1440).forEach { minutes ->
+                                    DropdownMenuItem(
+                                        text = { Text(if (minutes == 0) "准时" else "提前 $minutes 分钟") },
+                                        onClick = {
+                                            onDraftChange(draft.copy(reminder = minutes))
+                                            reminderMenu = false
+                                        }
+                                    )
+                                }
+                            } else {
+                                DropdownMenuItem(text = { Text("选择提醒时间") }, onClick = {
+                                    reminderTime = true
+                                    reminderMenu = false
+                                })
+                            }
+                        }
+                    }
+                }
+                val timing: @Composable () -> Unit = {
+                    if (draft.kind == CalendarKind.EVENT) {
+                        CalendarEditorValue("时间", draft.minute?.let(::formatCalendarMinute) ?: "全天", !saving,
+                            icon = { CalendarEditorClock(colors.primary) }) { timePicker = true }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (draft.lunar) "每年按农历重复" else "每年按公历重复",
+                                Modifier.weight(1f), style = text.bodyMedium
+                            )
+                            Switch(draft.annual, { onDraftChange(draft.copy(annual = it)) }, enabled = !saving)
+                        }
+                    }
+                }
+                if (wide) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(0.85f)) { timing() }
+                        Box(Modifier.weight(1.15f)) { reminder() }
                     }
                 } else {
-                    DropdownMenuItem(text = { Text("选择提醒时间") },
-                        onClick = {
-                            reminderTime = true
-                            reminderMenu = false
-                        })
+                    Column {
+                        timing()
+                        HorizontalDivider(color = colors.outlineVariant)
+                        reminder()
+                    }
+                }
+                val save = { onSave(draft.copy(title = draft.title.trim())) }
+                if (wide) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        if (showViewDay) TextButton(onClick = onClose, enabled = !saving) { Text("查看当天事项") }
+                        Spacer(Modifier.weight(1f))
+                        if (existing) TextButton(onClick = { deleteDialog = true }, enabled = !saving) {
+                            Text("删除", color = colors.error)
+                        } else if (!showViewDay) {
+                            TextButton(onClick = onClose, enabled = !saving) { Text("取消") }
+                        }
+                        Button(onClick = save, enabled = canSave, shape = RoundedCornerShape(12.dp)) { Text("保存") }
+                    }
+                } else {
+                    if (showViewDay || existing) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (showViewDay) TextButton(onClick = onClose, enabled = !saving) { Text("查看当天事项") }
+                            Spacer(Modifier.weight(1f))
+                            if (existing) TextButton(onClick = { deleteDialog = true }, enabled = !saving) {
+                                Text("删除", color = colors.error)
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = save, enabled = canSave,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("保存") }
                 }
             }
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onClose, enabled = !saving) { Text("查看当天事项") }
-            Spacer(Modifier.weight(1f))
-            if (existing) TextButton(onClick = { deleteDialog = true }, enabled = !saving) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            Button(onClick = { onSave(draft.copy(title = draft.title.trim())) }, enabled = !saving && draft.title.isNotBlank()) { Text("保存") }
-        }
     }
     if (datePicker) CalendarDateDialog(draft.date, draft.lunar, { datePicker = false }) { date, lunar ->
-        draft = draft.copy(date = date, lunar = lunar)
+        onDraftChange(draft.copy(date = date, lunar = lunar))
         datePicker = false
     }
     if (timePicker || reminderTime) {
@@ -477,34 +661,86 @@ private fun CalendarEditor(initial: CalendarItem, saving: Boolean, onClose: () -
             text = { TimePicker(state) },
             confirmButton = { TextButton(onClick = {
                 val minutes = state.hour * 60 + state.minute
-                draft = if (timePicker) draft.copy(minute = minutes,
+                onDraftChange(if (timePicker) draft.copy(minute = minutes,
                     reminder = draft.reminder?.let { if (draft.minute == null) 15 else it })
-                else draft.copy(reminder = minutes)
+                else draft.copy(reminder = minutes))
                 timePicker = false
                 reminderTime = false
             }) { Text("确认") } },
             dismissButton = { TextButton(onClick = {
-                if (timePicker) draft = draft.copy(minute = null,
-                    reminder = draft.reminder?.let { if (draft.minute != null) 540 else it })
+                if (timePicker) onDraftChange(draft.copy(minute = null,
+                    reminder = draft.reminder?.let { if (draft.minute != null) 540 else it }))
                 timePicker = false
                 reminderTime = false
             }) { Text(if (timePicker) "设为全天" else "取消") } })
     }
     if (deleteDialog) AlertDialog(onDismissRequest = { deleteDialog = false }, title = { Text("删除此事项？") },
         text = { if (initial.annual) Text("删除后，后续年份也会移除这一事项。") },
-        confirmButton = { TextButton(onClick = { deleteDialog = false; onDelete(initial) }) { Text("删除") } },
+        confirmButton = { TextButton(onClick = { deleteDialog = false; onDelete?.invoke(initial) }) { Text("删除") } },
         dismissButton = { TextButton(onClick = { deleteDialog = false }) { Text("取消") } })
 }
 
 @Composable
-private fun EditorRow(title: String, value: String, enabled: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick).padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.width(76.dp), style = MaterialTheme.typography.labelLarge)
-        Text(value, Modifier.weight(1f), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
-        Text("›", color = MaterialTheme.colorScheme.primary)
+private fun CalendarEditorDateCard(draft: CalendarItem, enabled: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val text = MaterialTheme.typography
+    val day = draft.date
+    val lunar = if (draft.lunar) remember(day) { CalendarDates.lunar(day).label() } else null
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(colors.primaryContainer)
+            .clickable(enabled = enabled, onClickLabel = "更改日期", onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(38.dp).clip(RoundedCornerShape(10.dp))
+                .background(colors.onPrimaryContainer.copy(alpha = 0.09f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Outlined.DateRange, null, Modifier.size(20.dp), tint = colors.onPrimaryContainer)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("日期 · ${day.year} 年", style = text.labelMedium, color = colors.onPrimaryContainer)
+            Text(
+                day.format(monthAndDay),
+                style = text.titleLarge, fontWeight = FontWeight.SemiBold,
+                color = colors.onPrimaryContainer
+            )
+            if (lunar != null) Text("农历 $lunar", style = text.labelMedium, color = colors.onPrimaryContainer)
+        }
+        Text("周${weekday[day.dayOfWeek.value - 1]}", style = text.labelLarge, color = colors.onPrimaryContainer)
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(17.dp), tint = colors.onPrimaryContainer)
     }
-    HorizontalDivider()
+}
+
+@Composable
+private fun CalendarEditorValue(title: String, value: String, enabled: Boolean, icon: @Composable () -> Unit, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val text = MaterialTheme.typography
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick).padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CompositionLocalProvider(LocalContentColor provides colors.primary) { icon() }
+        Text(title, style = text.bodyMedium)
+        Text(value, Modifier.weight(1f), color = colors.primary, style = text.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = colors.primary)
+    }
+}
+
+@Composable
+private fun CalendarEditorClock(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val stroke = 1.5.dp.toPx()
+        drawCircle(color, radius = size.minDimension / 2 - stroke, style = Stroke(stroke))
+        drawLine(color, Offset(center.x, size.height * 0.25f), center, stroke, StrokeCap.Round)
+        drawLine(color, center, Offset(size.width * 0.7f, size.height * 0.63f), stroke, StrokeCap.Round)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

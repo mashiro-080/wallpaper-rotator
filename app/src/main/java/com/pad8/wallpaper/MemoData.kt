@@ -481,34 +481,35 @@ class MemoRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
-    fun createCategory(name: String): MemoCategory {
+    fun createCategory(name: String): MemoCategory? {
+        if (name.isBlank()) return null
         val c = MemoCategory(
             id = UUID.randomUUID().toString().replace("-", "").take(10),
             name = name.trim(),
             createdAt = System.currentTimeMillis()
         )
-        saveCategories(loadCategories() + c)
-        return c
+        return c.takeIf { saveCategories(loadCategories() + c) }
     }
 
     /** 删分类不删内容：该分类下的待办和备忘自动变为未分类，同步复位小组件筛选防空列表 */
     @Synchronized
-    fun deleteCategory(id: String) {
+    fun deleteCategory(id: String): Boolean {
+        if (id.isBlank()) return false
         val cats = loadCategories()
         val nextCats = cats.filterNot { it.id == id }
-        if (nextCats.size != cats.size && !saveCategories(nextCats)) return
         val allTodos = loadTodos()
         if (allTodos.any { it.categoryId == id }) {
-            saveTodos(allTodos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })
+            if (!saveTodos(allTodos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) return false
         }
         val allMemos = loadMemos()
         if (allMemos.any { it.categoryId == id }) {
-            saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })
+            if (!saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) return false
         }
         val wPrefs = TodoWidgetPrefs(ctx)
         if (wPrefs.categoryId == id) {
             wPrefs.categoryId = ""
         }
+        return nextCats.size == cats.size || saveCategories(nextCats)
     }
 
     companion object {

@@ -15,6 +15,13 @@ import android.os.Build
 import java.time.LocalDate
 import java.time.ZoneId
 
+internal fun CalendarItem.reminderExpired(zone: ZoneId = ZoneId.systemDefault()): Boolean =
+    !annual && reminderAt(date, zone)?.let { it <= System.currentTimeMillis() } == true
+
+internal fun Context.needsCalendarNotificationPermission(item: CalendarItem): Boolean =
+    item.reminder != null && Build.VERSION.SDK_INT >= 33 &&
+        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
 internal data class CalendarOpenRequest(val day: LocalDate, val add: Boolean)
 
 internal object CalendarLinks {
@@ -25,15 +32,34 @@ internal object CalendarLinks {
         return PendingIntent.getActivity(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE)
     }
 
+    fun widgetTap(ctx: Context, day: LocalDate, action: CalendarWidgetTapAction, addInApp: Boolean = false): PendingIntent {
+        if (action == CalendarWidgetTapAction.OPEN) return pending(ctx, day, add = addInApp)
+        val intent = Intent(ctx, QuickAddCalendarActivity::class.java)
+            .setAction(Intent.ACTION_VIEW)
+            .setData(Uri.parse("violet-toolbox://calendar/${day.toEpochDay()}/quick-add"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return PendingIntent.getActivity(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
     fun parse(intent: Intent?): CalendarOpenRequest? {
+        val (day, action) = readLink(intent) ?: return null
+        if (action != "view" && action != "add") return null
+        return CalendarOpenRequest(day, action == "add")
+    }
+
+    fun parseQuickAdd(intent: Intent?): LocalDate? =
+        readLink(intent)?.takeIf { it.second == "quick-add" }?.first
+
+    private fun readLink(intent: Intent?): Pair<LocalDate, String>? {
         if (intent?.action != Intent.ACTION_VIEW) return null
         val uri = intent.data ?: return null
         if (uri.scheme != "violet-toolbox" || uri.host != "calendar") return null
-        val day = uri.pathSegments.getOrNull(0)?.toLongOrNull()?.let {
-            runCatching { LocalDate.ofEpochDay(it) }.getOrNull()
-        } ?: return null
+        val parts = uri.pathSegments
+        if (parts.size != 2) return null
+        val epoch = parts[0].toLongOrNull() ?: return null
+        val day = runCatching { LocalDate.ofEpochDay(epoch) }.getOrNull() ?: return null
         if (day.year !in CalendarDates.supportedYears) return null
-        return CalendarOpenRequest(day, uri.pathSegments.getOrNull(1) == "add")
+        return day to parts[1]
     }
 }
 
@@ -56,15 +82,7 @@ internal object CalendarReminders {
                 ctx, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val alarm = ctx.getSystemService(AlarmManager::class.java) ?: return
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarm.canScheduleExactAlarms()) {
-                try {
-                    alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, due, pending)
-                    return
-                } catch (_: SecurityException) {
-                    // 精确闹钟权限可能刚被撤回，仍保留普通通知提醒。
-                }
-            }
-            alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, due, pending)
+            setIdleAlarmWithFallback(alarm, AlarmManager.RTC_WAKEUP, due, pending)
         } catch (e: Exception) {
             AppLog.d(ctx, "calendar", "日历通知排程失败", e)
         }
@@ -138,8 +156,14 @@ class CalendarReceiver : BroadcastReceiver() {
             try {
                 when (intent.action) {
                     CalendarReminders.ACTION -> CalendarReminders.deliver(app, intent)
-                    CalendarReminders.WIDGET_TICK -> CalendarWidgets.refresh(app)
-                    else -> CalendarReminders.reschedule(app)
+                    CalendarReminders.WIDGET_TICK -> {
+                        TodoWidgetCore.scheduleFastRefresh(app)
+                        CalendarWidgets.refresh(app)
+                    }
+                    else -> {
+                        TodoWidgetCore.scheduleFastRefresh(app)
+                        CalendarReminders.reschedule(app)
+                    }
                 }
             } catch (e: Exception) {
                 AppLog.d(app, "calendar", "日历后台任务失败", e)
