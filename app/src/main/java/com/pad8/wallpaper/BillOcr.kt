@@ -84,7 +84,8 @@ object BillOcrEngine {
         "待支付", "待付款", "等待支付", "等待付款", "等待买家付款", "未支付", "未付款", "未扣费", "未扣款",
         "去支付", "去付款", "付款失败", "支付失败", "交易失败", "扣费失败", "扣款失败", "交易关闭", "订单已关闭",
         "已取消", "取消支付", "支付超时", "付款超时", "支付未完成", "付款未完成", "请输入支付密码", "塞钱进红包",
-        "正在支付", "付款中", "支付中", "转账中", "交易处理中"
+        "正在支付", "付款中", "支付中", "转账中", "交易处理中", "待扣款", "待扣费", "扣款失败",
+        "交易取消", "待付尾款", "尚未支付", "未完成支付", "支付已取消", "扣费中", "扣款中"
     )
 
     // 实时无障碍 OCR 专用：仅匹配「第一次刚付完款的即时结果页」关键词（绝不包含历史/详情页才有的提醒收款/已收款词）
@@ -199,17 +200,20 @@ object BillOcrEngine {
         val lines = PaymentReceipts.lines(rawText)
         if (lines.isEmpty()) return null
         val flat = lines.joinToString(" ")
-        if (hasUnpaidStatus(flat)) return null
+        if (hasUnpaidStatus(flat) || PaymentReceipts.invalidExpense(flat)) return null
         if (!strictLiveMode) {
             if (PaymentReceipts.unsuitableScreenshot(lines)) return null
             if (PaymentReceipts.bankDetail(lines)) return PaymentReceipts.bank(lines)
+            if (lines.any { it == "收入" || it == "收款" || it == "收款详情" || it == "收款凭证" } ||
+                positiveAmountRegex.containsMatchIn(flat) && !negativeAmountRegex.containsMatchIn(flat)) return null
             if ("订单详情" in lines) return PaymentReceipts.paidOrder(lines)
         }
 
         // 实时识别跳过历史转账详情，主动识图仍允许读取。
-        if (strictLiveMode && liveHistoryDetailMarkers.any { flat.contains(it) }) return null
+        if (strictLiveMode && (PaymentReceipts.liveHistory(lines) || liveHistoryDetailMarkers.any(flat::contains))) return null
 
-        val mentionsWeChatRedPacket = flat.contains("红包") && !flat.contains("支付宝")
+        val mentionsWeChatRedPacket = flat.contains("红包") && !flat.contains("支付宝") &&
+            !flat.contains("红包抵扣") && !flat.contains("红包优惠")
         if (redPacketSenderActivity || mentionsWeChatRedPacket) {
             if (prePaymentInputMarkers.any(flat::contains)) return null
             val cents = WeChatRedPacket.parseCompletedScreen(
@@ -225,7 +229,9 @@ object BillOcrEngine {
             )
         }
 
-        if (isPrePaymentInputText(rawText)) return null
+        val completed = PaymentReceipts.completed(lines)
+        val booked = !strictLiveMode && PaymentReceipts.bookedWallet(lines, flat)
+        if (!completed && !booked && isPrePaymentInputText(rawText)) return null
 
         val hasWaitPayee = !flat.contains("待你") && waitReceiverRegex.containsMatchIn(flat)
         val acceptedMatch = if (strictLiveMode) null else recipientAcceptedRegex.find(flat)
@@ -239,9 +245,9 @@ object BillOcrEngine {
             Regex("(?:^|\\s)完成(?:\\s|$)").containsMatchIn(flat)
         val isMinimalCompletePage = strictLiveMode && hasDoneButton && lines.size <= 12 &&
             (strictCurrencyDecimalRegex.containsMatchIn(flat) || strictNegativeDecimalRegex.containsMatchIn(flat))
-        val hasLiveCompletedMarker = hasWaitPayee || isMinimalCompletePage ||
-            (if (strictLiveMode) liveCompletedResultMarkers.any(flat::contains)
-             else PaymentReceipts.completed(lines) || lines.any { it in liveCompletedResultMarkers })
+        val hasLiveCompletedMarker = hasWaitPayee || isMinimalCompletePage || completed || booked ||
+            (if (strictLiveMode) PaymentReceipts.liveCompleted(lines) || liveCompletedResultMarkers.any(flat::contains)
+             else lines.any { it in liveCompletedResultMarkers })
         val hasPayContext = if (strictLiveMode) {
             hasLiveCompletedMarker
         } else {
@@ -269,9 +275,13 @@ object BillOcrEngine {
             else -> BillRecord.CHANNEL_WECHAT
         }
 
-        // 4. 提取核心支出金额（实时无障碍模式严格要求两位小数 .XX，彻底杜绝取消支付退回后误识乱码大整数！）
-        val cents = (if (!strictLiveMode && PaymentReceipts.completed(lines)) PaymentReceipts.paidAmount(lines)
-            else extractBestAmountCents(lines, flat, strictDecimalOnly = strictLiveMode)) ?: return null
+        // 截图必须有已付款凭据，不能在实付金额冲突时回退到商品价或余额。
+        val cents = when {
+            completed -> PaymentReceipts.paidAmount(lines, live = strictLiveMode)
+            booked -> PaymentReceipts.walletAmount(lines)
+            strictLiveMode && PaymentReceipts.liveCompleted(lines) -> PaymentReceipts.liveAmount(lines)
+            else -> extractBestAmountCents(lines, flat, strictDecimalOnly = strictLiveMode)
+        } ?: return null
 
         // 5. 判定交易类型标签
         val isTransfer = flat.contains("已转账") || flat.contains("转账成功") ||

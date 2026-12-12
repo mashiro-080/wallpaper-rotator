@@ -1,7 +1,6 @@
 package com.pad8.wallpaper
 
 import android.content.Context
-import android.util.AtomicFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -257,35 +256,21 @@ class BillRepo private constructor(private val ctx: Context) {
 
     private val captureLogs = CopyOnWriteArrayList<BillCaptureLogEntry>()
 
-    private fun readJson(f: File): String? = try {
-        val af = AtomicFile(f)
-        if (!f.exists() && !File(f.path + ".bak").exists()) null
-        else String(af.readFully(), Charsets.UTF_8)
-    } catch (t: Throwable) {
-        null
-    }
-
-    private fun backupCorruptFile(f: File) {
-        try {
-            if (f.exists() && f.length() > 0L) {
-                val bak = File(f.parentFile, "${f.nameWithoutExtension}.corrupt.${System.currentTimeMillis()}.json")
-                f.copyTo(bak, overwrite = true)
-                AppLog.d(ctx, "bill", "检测到损坏文件 ${f.name}，已隔离备份至 ${bak.name}")
-            }
-        } catch (t: Throwable) {
-            // 备份失败不影响主流程
-        }
-    }
-
-    private fun writeJson(f: File, text: String): Boolean = try {
-        writeAtomicJson(f, text)
-        true
-    } catch (t: Throwable) {
-        AppLog.d(ctx, "bill", "写入 ${f.name} 失败", t)
-        false
-    }
+    private val storage = CachedJsonFiles(ctx, "bill")
 
     // ---------- 诊断捕获日志（最近 30 条） ----------
+
+    @Synchronized
+    internal fun invalidateLan() {
+        recordsCache = null
+        ledgersCache = null
+        catsCache = null
+        memoryCache = null
+        pendingCache = null
+        confirmedPendingIds = emptySet()
+        autoRules = emptyList()
+        _revision.update { it + 1 }
+    }
 
     fun appendCaptureLog(entry: BillCaptureLogEntry) {
         captureLogs.add(0, entry)
@@ -314,7 +299,7 @@ class BillRepo private constructor(private val ctx: Context) {
     }
 
     private fun readPendingBillsLocked(): List<PendingBill> {
-        val text = readJson(pendingFile) ?: return emptyList()
+        val text = storage.read(pendingFile) ?: return emptyList()
         return try {
             val arr = JSONArray(text)
             val out = ArrayList<PendingBill>(arr.length())
@@ -339,8 +324,8 @@ class BillRepo private constructor(private val ctx: Context) {
                 }
             }
             out.sortedByDescending { it.timestamp }
-        } catch (t: Throwable) {
-            backupCorruptFile(pendingFile)
+        } catch (t: Exception) {
+            storage.invalid(pendingFile, t)
             emptyList()
         }
     }
@@ -363,7 +348,7 @@ class BillRepo private constructor(private val ctx: Context) {
                     .put("receiptKey", p.receiptKey)
             )
         }
-        if (!writeJson(pendingFile, arr.toString())) return false
+        if (!storage.write(pendingFile, arr.toString())) return false
         pendingCache = sorted
         // 暂存文件已清除确认过的条目，下次改写流水时可以丢弃确认凭据。
         confirmedPendingIds = emptySet()
@@ -460,7 +445,7 @@ class BillRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadLedgers(): List<BillLedger> {
         ledgersCache?.let { return it }
-        val text = readJson(ledgersFile)
+        val text = storage.read(ledgersFile)
         val loaded = if (text == null) {
             listOf(BillLedger(id = DEFAULT_LEDGER_ID, name = "日常账本", createdAt = System.currentTimeMillis()))
         } else {
@@ -472,8 +457,8 @@ class BillRepo private constructor(private val ctx: Context) {
                     out.add(BillLedger(o.getString("id"), o.getString("name"), o.optLong("createdAt", 0L)))
                 }
                 if (out.isEmpty()) listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本")) else out
-            } catch (t: Throwable) {
-                backupCorruptFile(ledgersFile)
+            } catch (t: Exception) {
+                storage.invalid(ledgersFile, t)
                 listOf(BillLedger(DEFAULT_LEDGER_ID, "日常账本"))
             }
         }
@@ -487,7 +472,7 @@ class BillRepo private constructor(private val ctx: Context) {
         list.forEach { l ->
             arr.put(JSONObject().put("id", l.id).put("name", l.name).put("createdAt", l.createdAt))
         }
-        if (!writeJson(ledgersFile, arr.toString())) return false
+        if (!storage.write(ledgersFile, arr.toString())) return false
         ledgersCache = list
         _revision.update { it + 1L }
         return true
@@ -521,11 +506,14 @@ class BillRepo private constructor(private val ctx: Context) {
         val next = list.filterNot { it.id == id }
         if (next.size == list.size) return false
         val recs = loadRecords()
+        if (!storage.readable(recordsFile, ledgersFile)) return false
         val remain = recs.filterNot { it.ledgerId == id }
-        val hadRecords = remain.size != recs.size
-        if (hadRecords && !saveRecordsLocked(remain)) return false
+        val oldRules = autoRules
+        val rules = oldRules.filterNot { it.ledgerId == id }
+        val changed = remain.size != recs.size || rules.size != oldRules.size
+        if (changed && !saveRecordsLocked(remain, rules = rules)) return false
         if (!saveLedgersLocked(next)) {
-            if (hadRecords) saveRecordsLocked(recs)
+            if (changed) saveRecordsLocked(recs, rules = oldRules)
             return false
         }
         val prefs = BillPrefs(ctx)
@@ -541,7 +529,7 @@ class BillRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadCategories(): List<BillCategory> {
         catsCache?.let { return it }
-        val text = readJson(categoriesFile)
+        val text = storage.read(categoriesFile)
         val loaded = if (text == null) {
             defaultCategories()
         } else {
@@ -562,8 +550,8 @@ class BillRepo private constructor(private val ctx: Context) {
                     )
                 }
                 out
-            } catch (t: Throwable) {
-                backupCorruptFile(categoriesFile)
+            } catch (t: Exception) {
+                storage.invalid(categoriesFile, t)
                 defaultCategories()
             }
         }
@@ -585,7 +573,7 @@ class BillRepo private constructor(private val ctx: Context) {
                     .put("createdAt", c.createdAt)
             )
         }
-        if (!writeJson(categoriesFile, arr.toString())) return false
+        if (!storage.write(categoriesFile, arr.toString())) return false
         catsCache = list
         _revision.update { it + 1L }
         return true
@@ -630,28 +618,29 @@ class BillRepo private constructor(private val ctx: Context) {
         if (old.name == trimmed) return true
         // 阻止同类型下重名导致统计卡片和快捷选中重复高亮
         if (all.any { it.id != id && it.isIncome == old.isIncome && it.name == trimmed }) return false
-        if (!saveCategoriesLocked(all.map { if (it.id == id) it.copy(name = trimmed) else it })) return false
-        // 同步更新同类型（支出/收入）的历史账单与商户记忆里的名称，避免跨类型误改
-        val recs = loadRecords()
-        if (recs.any { (it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name }) {
-            saveRecordsLocked(
-                recs.map {
-                    if ((it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name) {
-                        it.copy(categoryName = trimmed)
-                    } else it
-                }
-            )
+        val records = loadRecords()
+        val memory = if (old.isIncome) emptyMap() else loadMerchantMemoryLocked()
+        if (!storage.readable(categoriesFile, recordsFile) ||
+            (!old.isIncome && !storage.readable(memoryFile))) return false
+        val updateRecords = records.any {
+            (it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name
         }
-        if (!old.isIncome) {
-            val mem = loadMerchantMemoryLocked().toMutableMap()
-            var memChanged = false
-            mem.entries.forEach { e ->
-                if (e.value == old.name) {
-                    e.setValue(trimmed)
-                    memChanged = true
-                }
-            }
-            if (memChanged) saveMerchantMemoryLocked(mem)
+        val updateMemory = old.name in memory.values
+        // 分类表最后提交，途中失败时按相反顺序恢复已经落盘的数据。
+        if (updateMemory && !saveMerchantMemoryLocked(memory.mapValues { (_, name) ->
+                if (name == old.name) trimmed else name
+            })) return false
+        if (updateRecords && !saveRecordsLocked(records.map {
+                if ((it.type == BillRecord.TYPE_INCOME) == old.isIncome && it.categoryName == old.name)
+                    it.copy(categoryName = trimmed) else it
+            })) {
+            if (updateMemory) saveMerchantMemoryLocked(memory)
+            return false
+        }
+        if (!saveCategoriesLocked(all.map { if (it.id == id) it.copy(name = trimmed) else it })) {
+            if (updateRecords) saveRecordsLocked(records)
+            if (updateMemory) saveMerchantMemoryLocked(memory)
+            return false
         }
         return true
     }
@@ -660,7 +649,16 @@ class BillRepo private constructor(private val ctx: Context) {
     fun deleteCategory(id: String): Boolean {
         val all = loadCategories()
         val next = all.filterNot { it.id == id }
-        return next.size == all.size || saveCategoriesLocked(next)
+        if (next.size == all.size) return storage.readable(categoriesFile)
+        val records = loadRecords()
+        if (!storage.readable(recordsFile, categoriesFile)) return false
+        val oldRules = autoRules
+        val rules = oldRules.filterNot { it.categoryId == id }
+        if (rules.size == oldRules.size) return saveCategoriesLocked(next)
+        if (!saveRecordsLocked(records, rules = rules)) return false
+        if (saveCategoriesLocked(next)) return true
+        saveRecordsLocked(records, rules = oldRules)
+        return false
     }
 
     @Synchronized
@@ -685,7 +683,7 @@ class BillRepo private constructor(private val ctx: Context) {
     private fun loadMerchantMemoryLocked(): Map<String, String> {
         memoryCache?.let { return it }
         val map = LinkedHashMap<String, String>()
-        val text = readJson(memoryFile)
+        val text = storage.read(memoryFile)
         if (text != null) {
             runCatching {
                 val obj = JSONObject(text)
@@ -695,7 +693,7 @@ class BillRepo private constructor(private val ctx: Context) {
                     val v = obj.optString(k, "")
                     if (k.isNotBlank() && v.isNotBlank()) map[k] = v
                 }
-            }
+            }.onFailure { storage.invalid(memoryFile, it) }
         }
         memoryCache = map
         return map
@@ -704,7 +702,7 @@ class BillRepo private constructor(private val ctx: Context) {
     private fun saveMerchantMemoryLocked(map: Map<String, String>): Boolean {
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, v) }
-        if (!writeJson(memoryFile, obj.toString())) return false
+        if (!storage.write(memoryFile, obj.toString())) return false
         memoryCache = map
         return true
     }
@@ -781,6 +779,7 @@ class BillRepo private constructor(private val ctx: Context) {
         if (!prefs.autoCaptureEnabled || !prefs.autoBookEnabled || bill.receiptKey.isBlank()) return false
         if (loadLedgers().none { it.id == ledgerId }) return false
         val category = autoCategoryFor(bill, ledgerId) ?: return false
+        if (!storage.readable(recordsFile, ledgersFile, categoriesFile, pendingFile)) return false
         // 已有足够同商家消费记录时，金额明显异常的交易交给用户处理。
         val history = loadRecords().asSequence().filter {
             !it.autoBooked && it.ledgerId == ledgerId && it.channel == bill.channel &&
@@ -823,7 +822,7 @@ class BillRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadRecords(): List<BillRecord> {
         recordsCache?.let { return it }
-        val text = readJson(recordsFile) ?: return emptyList<BillRecord>().also { recordsCache = it }
+        val text = storage.read(recordsFile) ?: return emptyList<BillRecord>().also { recordsCache = it }
         val loaded = try {
             val root = JSONTokener(text).nextValue()
             val arr = if (root is JSONObject) root.getJSONArray("records") else root as JSONArray
@@ -867,8 +866,8 @@ class BillRepo private constructor(private val ctx: Context) {
                 }
             }
             out.sortedByDescending { it.timestamp }
-        } catch (t: Throwable) {
-            backupCorruptFile(recordsFile)
+        } catch (t: Exception) {
+            storage.invalid(recordsFile, t)
             emptyList()
         }
         recordsCache = loaded
@@ -897,7 +896,7 @@ class BillRepo private constructor(private val ctx: Context) {
             .put("confirmedPendingIds", JSONArray(pendingIds))
             .put("autoRules", ruleArr)
             .toString()
-        if (!writeJson(recordsFile, json)) return false
+        if (!storage.write(recordsFile, json)) return false
         recordsCache = sorted
         confirmedPendingIds = pendingIds
         autoRules = rules
@@ -930,12 +929,14 @@ class BillRepo private constructor(private val ctx: Context) {
         val pending = if (pendingId == null) emptyList() else loadPendingBills()
         val pendingPayment = pending.firstOrNull { it.id == pendingId }
         if (pendingId != null && pendingPayment == null) {
+            if (!storage.readable(pendingFile)) return BillSaveResult.WRITE_FAILED
             return BillSaveResult.ALREADY_RESOLVED
         }
         val cleanCat = categoryName.trim().ifEmpty { if (type == BillRecord.TYPE_INCOME) "其他收入" else "其他" }
         val cleanRemark = remark.trim()
         val cleanMerchant = MerchantCleaner.clean(merchant)
         val validLedgers = loadLedgers().map { it.id }.toSet()
+        if (!storage.readable(ledgersFile)) return BillSaveResult.WRITE_FAILED
         val targetLedgers = ledgerIds.filter { it in validLedgers }.distinct().ifEmpty { listOf(loadLedgers().first().id) }
         val isIncome = (type == BillRecord.TYPE_INCOME)
 
@@ -1032,6 +1033,16 @@ class BillRepo private constructor(private val ctx: Context) {
 
     // ---------- JSON 备份导出与导入（手机 <-> 小米平板 8 离线同步 & 防丢账） ----------
 
+    // 同步会单独读取原始 JSON，此处只检查可读性，避免再次构造整份导出文件。
+    @Synchronized
+    internal fun checkLanReadable() {
+        loadLedgers()
+        loadCategories()
+        loadRecords()
+        loadMerchantMemoryLocked()
+        check(storage.readable(ledgersFile, categoriesFile, recordsFile, memoryFile)) { "记账数据读取失败" }
+    }
+
     @Synchronized
     fun exportBackupJson(): String {
         val root = JSONObject()
@@ -1065,6 +1076,7 @@ class BillRepo private constructor(private val ctx: Context) {
         val mObj = JSONObject()
         loadMerchantMemoryLocked().forEach { (k, v) -> mObj.put(k, v) }
         root.put("merchantMemory", mObj)
+        check(storage.readable(ledgersFile, categoriesFile, recordsFile, memoryFile)) { "记账数据读取失败" }
         return root.toString(2)
     }
 
@@ -1091,6 +1103,13 @@ class BillRepo private constructor(private val ctx: Context) {
                 }
             }
             if (root.has("merchantMemory")) root.getJSONObject("merchantMemory")
+            loadLedgers()
+            loadCategories()
+            loadRecords()
+            loadMerchantMemoryLocked()
+            if (!storage.readable(ledgersFile, categoriesFile, recordsFile, memoryFile)) {
+                return false to "本地记账数据读取失败，已停止导入"
+            }
             var addedRecs = 0
 
             val lArr = root.optJSONArray("ledgers")
@@ -1109,16 +1128,21 @@ class BillRepo private constructor(private val ctx: Context) {
             val cArr = root.optJSONArray("categories")
             if (cArr != null && cArr.length() > 0) {
                 val cur = loadCategories().toMutableList()
-                val existingKey = cur.map { "${it.name}|${it.isIncome}" }.toHashSet()
+                val categoryIds = cur.mapTo(HashSet()) { it.id }
+                val existingKey = cur.mapTo(HashSet()) { it.name to it.isIncome }
                 for (i in 0 until cArr.length()) {
                     val o = cArr.getJSONObject(i)
                     val name = o.getString("name")
                     val isInc = o.optBoolean("isIncome", false)
-                    val key = "$name|$isInc"
-                    if (key !in existingKey) {
+                    val key = name to isInc
+                    if (existingKey.add(key)) {
+                        // 旧备份可能含有已改名分类的原 ID，同一 ID 不能同时指向两个分类。
+                        val incomingId = o.optString("id")
+                        val categoryId = if (incomingId.isNotBlank() && categoryIds.add(incomingId)) incomingId
+                            else "cat_${UUID.randomUUID()}".also { categoryIds.add(it) }
                         cur.add(
                             BillCategory(
-                                id = o.optString("id", "cat_${UUID.randomUUID().toString().take(8)}"),
+                                id = categoryId,
                                 name = name,
                                 colorHex = o.optInt("colorHex", COLOR_PALETTE[cur.size % COLOR_PALETTE.size]),
                                 useCount = o.optInt("useCount", 0),
@@ -1126,7 +1150,6 @@ class BillRepo private constructor(private val ctx: Context) {
                                 createdAt = o.optLong("createdAt", 0L)
                             )
                         )
-                        existingKey.add(key)
                     }
                 }
                 if (!saveCategoriesLocked(cur)) return false to "分类导入失败，请重试"

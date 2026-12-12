@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/calendar_day" android:layout_width="0dp" android:layout_height="match_parent"
+    android:layout_weight="1" android:layout_margin="1dp"
+    android:background="@drawable/calendar_day_clip" android:clipToOutline="true">
+    <LinearLayout android:id="@+id/calendar_day_fill" android:orientation="vertical"
+        android:layout_width="match_parent" android:layout_height="match_parent">
+        <TextView android:id="@+id/calendar_day_number" style="@style/CalendarWidgetCell"
+            android:layout_width="match_parent" android:layout_height="0dp"
+            android:layout_weight="1.4" android:textStyle="bold" android:gravity="center_horizontal|bottom"
+            android:maxLines="1" android:autoSizeMaxTextSize="20sp" />
+        <TextView android:id="@+id/calendar_day_caption" style="@style/CalendarWidgetCell"
+            android:layout_width="match_parent" android:layout_height="0dp"
+            android:autoSizeMinTextSize="5sp" android:autoSizeMaxTextSize="12sp"
+            android:gravity="center_horizontal|top" android:maxLines="1" />
+    </LinearLayout>
+    <TextView android:id="@+id/calendar_day_badge"
+        android:layout_width="10dp" android:layout_height="10dp"
+        android:layout_gravity="top|end" android:layout_marginEnd="2dp" android:layout_marginTop="3dp"
+        android:background="@drawable/calendar_day_badge" android:visibility="gone"
+        android:includeFontPadding="false" android:gravity="center" android:textStyle="bold"
+        android:textColor="@color/calendar_badge_ink" android:textSize="6.5dp" android:maxLines="1"
+        android:importantForAccessibility="no" />
+</FrameLayout>

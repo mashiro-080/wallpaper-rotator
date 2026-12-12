@@ -101,7 +101,37 @@ object TodoWidgetCore {
     internal fun hasWidgets(ctx: Context, manager: AppWidgetManager): Boolean =
         allProviders.any { (provider, _, _) -> manager.getAppWidgetIds(ComponentName(ctx, provider)).isNotEmpty() }
 
-    internal data class Row(val item: TodoItem, val calendarSubtitle: String? = null)
+    internal data class Row(val item: TodoItem, val calendarSubtitle: String? = null) {
+        val key = if (calendarSubtitle == null) "todo:${item.id}" else "calendar:${item.id}"
+    }
+
+    internal data class Snapshot(val day: java.time.LocalDate, val catName: String?, val rows: List<Row>)
+
+    internal fun snapshot(ctx: Context, prefs: TodoWidgetPrefs): Snapshot {
+        val repo = MemoRepo.get(ctx)
+        val category = prefs.categoryId.takeIf { it.isNotEmpty() }?.let { id ->
+            repo.loadCategories().firstOrNull { it.id == id }
+        }
+        val all = repo.loadTodos()
+        val manual = if (category == null) all else all.filter { it.categoryId == category.id }
+        val day = java.time.LocalDate.now()
+        val calendar = CalendarTodos.load(ctx, day)
+        return Snapshot(day, category?.name, orderedRows(calendar, manual, prefs.hideCompleted, frozenOrderIds))
+    }
+
+    internal fun orderedRows(
+        calendar: List<CalendarTodo>, manual: List<TodoItem>, hideCompleted: Boolean, frozen: List<String>?
+    ): List<Row> {
+        val rows = calendar.map { Row(it.asRow(), it.subtitle) } + manual.map { Row(it) }
+        // 过渡期只保留点击前可见的行，避免勾选时闪出原本隐藏的已完成项。
+        if (frozen != null) {
+            val byKey = rows.associateBy { it.key }
+            return frozen.mapNotNull { byKey[it] }
+        }
+        // 稳定分组，保留今日行程优先级与普通待办原有排序。
+        val (pending, completed) = rows.partition { !it.item.done }
+        return if (hideCompleted) pending else pending + completed.sortedByDescending { it.item.doneAt }
+    }
 
     private val bgCache = ConcurrentHashMap<String, Bitmap>()
     private val subDateFmt = ThreadLocal.withInitial { SimpleDateFormat("M/d HH:mm", Locale.CHINA) }
@@ -112,8 +142,8 @@ object TodoWidgetCore {
             Thread(r, "todo-widget-serial").apply { isDaemon = true }
         }
 
-    /** 两段式过渡期间冻结列表顺序（仅在 executor 线程访问），让用户先看清原位打勾/取消，再整齐沉底/上升 */
-    private var frozenOrderIds: List<String>? = null
+    /** 两段式过渡期间冻结列表顺序（串行写入，旧版桌面服务也会读取），让用户先看清原位打勾/取消，再整齐沉底/上升 */
+    @Volatile private var frozenOrderIds: List<String>? = null
     private var settleFuture: java.util.concurrent.ScheduledFuture<*>? = null
     private const val SETTLE_DELAY_MS = 280L
 
@@ -124,15 +154,21 @@ object TodoWidgetCore {
     }
 
     /** 桌面点左侧方框：0ms 原位打勾/划线反馈 -> 280ms 无新点击后自动沉底/上升 */
-    fun toggleWithTransition(ctx: Context, todoId: String) {
-        val app = ctx.applicationContext
-        val repo = MemoRepo.get(app)
+    fun toggleWithTransition(app: Context, id: String, calendar: Boolean) {
         if (frozenOrderIds == null) {
-            frozenOrderIds = repo.loadTodos().map { it.id }
+            frozenOrderIds = snapshot(app, TodoWidgetPrefs(app)).rows.map { it.key }
         }
-        val updated = repo.toggleTodo(todoId)
-        if (updated != null) {
-            AppLog.d(app, "todo_widget", "勾选 ${updated.title} -> done=${updated.done}")
+        val saved = try {
+            if (calendar) CalendarTodos.toggle(app, id) else MemoRepo.get(app).toggleTodo(id) != null
+        } catch (t: Throwable) {
+            clearTransitionLocked()
+            refreshAll(app)
+            throw t
+        }
+        if (!saved) {
+            clearTransitionLocked()
+            refreshAll(app)
+            return
         }
         // 第 1 阶段：保持原位，立刻显示打勾/取消与未完成计数变化
         refreshAll(app)
@@ -187,27 +223,28 @@ object TodoWidgetCore {
     }
 
     fun refreshAll(ctx: Context) {
-        try {
-            val mgr = AppWidgetManager.getInstance(ctx)
-            allProviders.forEach { (cls, defW, defH) ->
-                val ids = mgr.getAppWidgetIds(ComponentName(ctx, cls))
-                if (ids.isNotEmpty()) {
-                    ids.forEach { updateOne(ctx, mgr, it, defW, defH) }
-                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                        @Suppress("DEPRECATION")
-                        mgr.notifyAppWidgetViewDataChanged(ids, R.id.todo_widget_list)
-                    }
+        val manager = AppWidgetManager.getInstance(ctx)
+        val prefs = TodoWidgetPrefs(ctx)
+        // 同一轮所有尺寸共用行和计数，没有桌面实例时跳过数据加载。
+        val data by lazy(LazyThreadSafetyMode.NONE) { snapshot(ctx, prefs) }
+        allProviders.forEach { (cls, defW, defH) ->
+            try {
+                manager.getAppWidgetIds(ComponentName(ctx, cls)).forEach { id ->
+                    refreshOne(ctx, id, defW, defH, manager, prefs, data)
                 }
+            } catch (e: Exception) {
+                AppLog.d(ctx, "todo_widget", "读取待办小组件失败 ${cls.simpleName}", e)
             }
-        } catch (t: Throwable) {
-            AppLog.d(ctx, "todo_widget", "刷新待办小组件失败", t)
         }
     }
 
-    fun refreshOne(ctx: Context, id: Int, defW: Int, defH: Int) {
+    internal fun refreshOne(
+        ctx: Context, id: Int, defW: Int, defH: Int, manager: AppWidgetManager? = null,
+        prefs: TodoWidgetPrefs = TodoWidgetPrefs(ctx), data: Snapshot? = null
+    ) {
         try {
-            val mgr = AppWidgetManager.getInstance(ctx)
-            updateOne(ctx, mgr, id, defW, defH)
+            val mgr = manager ?: AppWidgetManager.getInstance(ctx)
+            updateOne(ctx, mgr, id, defW, defH, prefs, data ?: snapshot(ctx, prefs))
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                 @Suppress("DEPRECATION")
                 mgr.notifyAppWidgetViewDataChanged(intArrayOf(id), R.id.todo_widget_list)
@@ -284,31 +321,11 @@ object TodoWidgetCore {
         return w.coerceIn(100, 900) to h.coerceIn(100, 900)
     }
 
-    private fun updateOne(ctx: Context, mgr: AppWidgetManager, id: Int, defW: Int, defH: Int) {
-        val wPrefs = TodoWidgetPrefs(ctx)
-        val repo = MemoRepo.get(ctx)
-        // 读取一次原子快照：未完成数与列表行严格同源，绝不乱报
-        val sortedAll = repo.loadTodos()
-        val frozen = frozenOrderIds
-        val all = if (frozen != null) {
-            val map = sortedAll.associateBy { it.id }
-            val frozenSet = frozen.toHashSet()
-            val ordered = frozen.mapNotNull { map[it] }
-            val extras = sortedAll.filter { it.id !in frozenSet }
-            extras + ordered
-        } else {
-            sortedAll
-        }
-        val rawCatId = wPrefs.categoryId
-        val catName = if (rawCatId.isEmpty()) null else repo.loadCategories().firstOrNull { it.id == rawCatId }?.name
-        val catId = if (catName != null) rawCatId else ""
-        val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
-        val displayList = if (wPrefs.hideCompleted && frozen == null) byCat.filterNot { it.done } else byCat
-        val manualUndone = byCat.count { !it.done }
-
-        val day = java.time.LocalDate.now()
-        val calendar = CalendarTodos.load(ctx, day)
-        val calendarRows = calendarRows(calendar, wPrefs.hideCompleted)
+    private fun updateOne(
+        ctx: Context, mgr: AppWidgetManager, id: Int, defW: Int, defH: Int,
+        wPrefs: TodoWidgetPrefs, content: Snapshot
+    ) {
+        val (day, catName, rows) = content
         val (dpW, dpH) = widgetSizeDp(ctx, mgr, id, defW, defH)
         val compact = dpW < 185
 
@@ -316,11 +333,11 @@ object TodoWidgetCore {
         val titleColor = if (lightText) Color.WHITE else Color.parseColor("#1B1B1F")
         val subColor = if (lightText) Color.parseColor("#CCFFFFFF") else Color.parseColor("#B01B1F2A")
 
-        val undoneCount = manualUndone + calendar.count { !it.done }
+        val undoneCount = rows.count { !it.item.done }
         val views = RemoteViews(ctx.packageName, R.layout.widget_todo)
         views.setTextViewText(R.id.todo_widget_calendar_today, CalendarTodos.heading(day, compact))
         views.setTextColor(R.id.todo_widget_calendar_today, subColor)
-        views.setViewVisibility(R.id.todo_widget_calendar_today, if (calendarRows.isEmpty()) View.GONE else View.VISIBLE)
+        views.setViewVisibility(R.id.todo_widget_calendar_today, if (rows.any { it.calendarSubtitle != null && !it.item.done }) View.VISIBLE else View.GONE)
         views.setTextViewText(R.id.todo_widget_title, catName ?: if (compact) "待办" else "待办事项")
         views.setTextColor(R.id.todo_widget_title, titleColor)
         views.setTextViewText(R.id.todo_widget_count, if (compact) "$undoneCount" else "$undoneCount 未完成")
@@ -366,7 +383,7 @@ object TodoWidgetCore {
             val builder = RemoteViews.RemoteCollectionItems.Builder()
                 .setHasStableIds(false)
                 .setViewTypeCount(1)
-            (calendarRows + displayList.map { Row(it) }).forEachIndexed { index, row ->
+            rows.forEachIndexed { index, row ->
                 builder.addItem(index.toLong(), buildRowRemoteViews(ctx, row, lightText))
             }
             views.setRemoteAdapter(R.id.todo_widget_list, builder.build())
@@ -382,9 +399,6 @@ object TodoWidgetCore {
 
         mgr.updateAppWidget(id, views)
     }
-
-    internal fun calendarRows(calendar: List<CalendarTodo>, hideCompleted: Boolean): List<Row> =
-        calendar.filterNot { hideCompleted && it.done }.map { Row(it.asRow(), it.subtitle) }
 
     /** 获取当前屏幕物理分辨率（考虑横竖屏） */
     internal fun screenSizePx(ctx: Context): Pair<Int, Int> {
@@ -471,7 +485,7 @@ object TodoWidgetCore {
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(out)
             val rect = RectF(0f, 0f, w.toFloat(), h.toFloat())
-            val alpha = (wPrefs.opacity * 255 / 100).coerceIn(0, 220)
+            val alpha = wPrefs.backgroundAlpha
 
             val clipPath = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
             canvas.save()
@@ -757,15 +771,8 @@ private class TodoRemoteViewsFactory(private val ctx: Context) : RemoteViewsServ
 
     override fun onDataSetChanged() {
         val wPrefs = TodoWidgetPrefs(ctx)
-        val repo = MemoRepo.get(ctx)
         lightText = wPrefs.textTheme != "dark"
-        val rawCatId = wPrefs.categoryId
-        val catId = if (rawCatId.isNotEmpty() && repo.loadCategories().any { it.id == rawCatId }) rawCatId else ""
-        val all = repo.loadTodos()
-        val byCat = if (catId.isEmpty()) all else all.filter { it.categoryId == catId }
-        val calendar = CalendarTodos.load(ctx, java.time.LocalDate.now())
-        val manual = if (wPrefs.hideCompleted) byCat.filterNot { it.done } else byCat
-        items = TodoWidgetCore.calendarRows(calendar, wPrefs.hideCompleted) + manual.map { TodoWidgetCore.Row(it) }
+        items = TodoWidgetCore.snapshot(ctx, wPrefs).rows
     }
 
     override fun onDestroy() {
@@ -791,16 +798,12 @@ class TodoWidgetActionReceiver : BroadcastReceiver() {
         if (intent.action != TodoWidgetCore.ACTION_TOGGLE) return
         val calendarKey = intent.getStringExtra(TodoWidgetCore.EXTRA_CALENDAR_TODO)
         val todoId = intent.getStringExtra(TodoWidgetCore.EXTRA_TODO_ID)
-        if (todoId == null && calendarKey == null) return
+        val id = calendarKey ?: todoId ?: return
         val app = context.applicationContext
         val pending = goAsync()
         TodoWidgetCore.executor.execute {
             try {
-                if (calendarKey != null) {
-                    if (!CalendarTodos.toggle(app, calendarKey)) TodoWidgetCore.scheduleFastRefresh(app)
-                } else if (todoId != null) {
-                    TodoWidgetCore.toggleWithTransition(app, todoId)
-                }
+                TodoWidgetCore.toggleWithTransition(app, id, calendarKey != null)
             } catch (t: Throwable) {
                 AppLog.d(app, "todo_widget", "桌面勾选待办失败", t)
             } finally {

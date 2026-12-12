@@ -157,7 +157,7 @@ object BillTextParser {
         "已支付", "支付成功", "付款成功", "已转账", "转账成功", "转出", "转给", "转账给",
         "支出", "消费", "扣款", "扣费", "扣除", "代扣",
         "自动续费", "续费", "免密", "实付", "扣费凭证", "扣费成功", "消费金额", "已扣",
-        "快捷支付", "付款", "向", "交易成功", "微信支付凭证", "支出人民币", "消费人民币"
+        "快捷支付", "付款金额", "交易成功", "微信支付凭证", "支出人民币", "消费人民币"
     )
 
     private val bankStrictKeywords = listOf(
@@ -173,8 +173,15 @@ object BillTextParser {
             "已(?:成功)?扣[款费除]|扣[款费除](?:凭证|通知|提醒|成功|完成|失败|金额)|续费(?:成功|完成)"
     )
     private const val DEBIT_ACTION = "(?:扣款|扣费|扣除|代扣|续费|支付|付款|交易)"
+    private val outgoingNotice = Regex("支付通知|付款通知|支付提醒|付款提醒")
+    private val ordinaryReceipt = Regex("""(?:微信支付凭证|支付凭证|付款凭证|消费成功|已消费|已支出|(?:你|您)?(?:已)?向[^，,。;\n]{1,35}(?:支付|付款)(?=[:\s¥￥0-9]))""")
+    private fun ordinaryPayment(text: String): Boolean =
+        ordinaryReceipt.containsMatchIn(text) || (outgoingNotice.containsMatchIn(text) &&
+            (text.contains("收款方") || text.contains("收款商户")) &&
+            (text.contains("付款金额") || text.contains("支付金额")))
+
     private val completedDebit = Regex(
-        "$DEBIT_ACTION(?:已)?(?:成功|完成)|(?:已(?:经)?(?:成功)?|成功)\\s*(?:自动|免密)?$DEBIT_ACTION|" +
+        "$DEBIT_ACTION(?:已)?(?:成功|完成)|(?:已(?:经)?(?:成功|完成)?|成功)\\s*(?:自动|免密)?$DEBIT_ACTION|" +
             "已(?:从|通过|使用|为你)[^,。;\\n]{0,24}$DEBIT_ACTION"
     )
     private val debitReceipt = Regex("(?:^|[\n:|·])\\s*(?:扣[款费]|代扣)凭证(?=[:,\\s]|$)")
@@ -281,12 +288,12 @@ object BillTextParser {
             val debitBody = if (ticker.isNotBlank() && ticker != body) "$fullBody\n$ticker" else fullBody
             val debitText = if (includeSubText) "$title\n$debitBody" else debitBody
             val normalized = Normalizer.normalize(debitText, Normalizer.Form.NFKC)
-            if (automaticDebitHint.containsMatchIn(normalized)) {
-                return parseAutomaticDebit(channel, title, debitBody, normalized)
-            }
-            if (channel == BillRecord.CHANNEL_ALIPAY && completedDebit.containsMatchIn(normalized) &&
-                (normalized.contains("收款方") || normalized.contains("收款商户") || normalized.contains("淘宝"))) {
-                return parseAutomaticDebit(channel, title, debitBody, normalized)?.copy(sourceTag = "支付捕获")
+            if (PaymentReceipts.invalidExpense(normalized) || BillOcrEngine.hasUnpaidStatus(normalized) ||
+                nonDebitNotice.containsMatchIn(normalized)) return null
+            val automatic = automaticDebitHint.containsMatchIn(normalized)
+            val completed = completedDebit.containsMatchIn(normalized) || ordinaryPayment(normalized)
+            if (automatic || completed) {
+                return parseDebitReceipt(channel, title, debitBody, normalized, completed, automatic)
             }
         }
 
@@ -315,9 +322,9 @@ object BillTextParser {
         return ParsedExpense(channel = channel, amountCents = cents, merchant = merchant, sourceTag = sourceTag)
     }
 
-    private fun parseAutomaticDebit(channel: String, title: String, body: String, text: String): ParsedExpense? {
-        if (nonDebitNotice.containsMatchIn(text)) return null
-        val completed = completedDebit.containsMatchIn(text)
+    private fun parseDebitReceipt(
+        channel: String, title: String, body: String, text: String, completed: Boolean, automatic: Boolean
+    ): ParsedExpense? {
         val receipt = debitReceipt.containsMatchIn(text)
         if (!completed && (text.contains("余额不足") || !receipt && !debitNotice.containsMatchIn(text))) return null
 
@@ -340,7 +347,11 @@ object BillTextParser {
             else BillMoney.parseToCents(match.groupValues[1].ifEmpty { match.groupValues[2] })
         }.distinct().singleOrNull()?.takeIf { completed || receipt } ?: return null
 
-        val sourceTag = if (text.contains("免密") && !automaticDebitTag.containsMatchIn(text)) "免密支付" else "自动扣费"
+        val sourceTag = when {
+            !automatic -> "支付捕获"
+            text.contains("免密") && !automaticDebitTag.containsMatchIn(text) -> "免密支付"
+            else -> "自动扣费"
+        }
         return ParsedExpense(channel, cents, extractMerchant(title, body), sourceTag)
     }
 
@@ -859,10 +870,10 @@ object BillCaptureDispatcher {
         )
 
         // 主扫付款时通知常先于微信关闭密码窗、跳转支付成功页/商户小程序 100~450ms 到达；
-        // 在主线程错峰 550ms 后拉起，让微信先完成页面切换，避免确认抽屉被瞬间覆盖或被安全窗拦截
+        // 支付应用在前台切换时短暂错峰，后台扣款通知直接拉起。
         val delayMs = when {
             forcePopup -> 0L
-            source == "通知" -> NOTIF_SETTLE_DELAY_MS
+            source == "通知" && BillAccessibilityService.isPaymentAppCurrentlyForeground() -> NOTIF_SETTLE_DELAY_MS
             source == "无障碍" || source == "无障碍OCR" -> A11Y_SETTLE_DELAY_MS
             else -> OCR_SETTLE_DELAY_MS
         }
@@ -1170,7 +1181,7 @@ class BillNotificationListener : NotificationListenerService() {
             sourceTag = parsed.sourceTag,
             detailKey = BillOcrEngine.resultDetailKey(raw),
             notificationId = notificationId,
-            notificationTime = notification.`when`.takeIf { it > 0L }
+            notificationTime = notifWhen
         )
     }
 }
@@ -1195,8 +1206,8 @@ class BillAccessibilityService : AccessibilityService() {
         @Volatile
         private var liveInstanceRef: WeakReference<BillAccessibilityService>? = null
 
-        // 3 次初始有界重试（120ms -> 1180ms -> 2260ms，首帧极速扫描且间隔 >1010ms 避开系统 1 秒截屏限频）
-        private val RETRY_DELAYS_MS = longArrayOf(120L, 1180L, 2260L)
+        // 先读文字节点，约 0.4 / 1.1 / 2.2 秒补扫，内存 OCR 单独限频。
+        private val RETRY_DELAYS_MS = longArrayOf(60L, 400L, 1120L, 2220L)
         // 检测到 FLAG_SECURE 密码黑屏窗后，每 1.02 秒守候，且窗口一变立即抢跑触发（最长 20 秒，退回聊天/切走/锁屏秒停）
         private const val SECURE_WATCH_INTERVAL_MS = 1_020L
         private const val SECURE_WATCH_MAX_TICKS = 20
@@ -1237,7 +1248,8 @@ class BillAccessibilityService : AccessibilityService() {
 
     private val cachedPrefs by lazy { BillPrefs(applicationContext) }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val pendingScanRunnables = mutableListOf<Runnable>()
+    private var pendingScan: Runnable? = null
+    private var firstScanPending = false
     private var secureWatchRunnable: Runnable? = null
     private var secureWatchTicks = 0
     private var secureWatchBlackFrames = 0
@@ -1264,7 +1276,6 @@ class BillAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastA11yOcrAt = 0L
 
-    private val standaloneAmountRegex = Regex("^[¥￥]?\\s*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})\\s*元?$")
     private val explicitCurrencyAmountRegex = Regex("[¥￥]\\s*([0-9]{1,6}(?:,[0-9]{3})*\\.[0-9]{2})(?![0-9])")
     private val currencySymbolOnly = setOf("¥", "￥")
     private val plainNumberRegex = Regex("^([0-9]{1,7}(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)$")
@@ -1317,10 +1328,9 @@ class BillAccessibilityService : AccessibilityService() {
     }
 
     private fun cancelScheduledScans() {
-        for (r in pendingScanRunnables) {
-            mainHandler.removeCallbacks(r)
-        }
-        pendingScanRunnables.clear()
+        pendingScan?.let { mainHandler.removeCallbacks(it) }
+        pendingScan = null
+        firstScanPending = false
     }
 
     private fun startSecurePayWatcherOnMain(app: Context, pkg: String, shortCls: String) {
@@ -1812,8 +1822,8 @@ class BillAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 尾沿防抖 + 3 次有界重试：先在 120ms 扫第一帧，若遇转圈/延迟渲染再自动补扫 1180ms / 2260ms，命中即停
-        cancelScheduledScans()
+        // 同一窗口连续重绘时保留首帧任务，避免一直推迟识别。新窗口和新结果可抢占延迟重试。
+        if (firstScanPending && event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         currentRetryGen += 1L
         val gen = currentRetryGen
         scheduleAttempt(app, prefs, pkg, currentActivityClass, attemptIdx = 0, gen = gen, delayMs = RETRY_DELAYS_MS[0])
@@ -1828,12 +1838,14 @@ class BillAccessibilityService : AccessibilityService() {
         gen: Long,
         delayMs: Long
     ) {
-        lateinit var r: Runnable
-        r = Runnable {
-            pendingScanRunnables.remove(r)
+        cancelScheduledScans()
+        firstScanPending = attemptIdx == 0
+        val r = Runnable {
+            pendingScan = null
+            firstScanPending = false
             performWindowScan(app, prefs, pkg, clsSnapshot, attemptIdx, gen)
         }
-        pendingScanRunnables.add(r)
+        pendingScan = r
         mainHandler.postDelayed(r, delayMs)
     }
 
@@ -1964,11 +1976,9 @@ class BillAccessibilityService : AccessibilityService() {
         val mergedLines = mergeCurrencyNodes(texts)
         if (redPacketPage) return dispatchRedPacketFromNodes(app, mergedLines)
         val joined = mergedLines.joinToString(" ")
-        if (BillOcrEngine.hasUnpaidStatus(joined)) return false
+        if (BillOcrEngine.hasUnpaidStatus(joined) || PaymentReceipts.invalidExpense(joined)) return false
         if (isIncomingOrHistoryLines(mergedLines)) return false
-        val hasPaySuccess = mergedLines.any {
-            it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
-        }
+        val hasPaySuccess = PaymentReceipts.liveCompleted(mergedLines)
         val hasTransferMarker = hasTransferResultMarker(mergedLines)
         val hasDoneBtn = mergedLines.any { it == "完成" || it == "返回商家" || it == "我知道了" }
         val isMinimalComplete = hasDoneBtn &&
@@ -1977,11 +1987,7 @@ class BillAccessibilityService : AccessibilityService() {
             !isPrePayInputLines(mergedLines)
         if (!hasPaySuccess && !hasTransferMarker && !isMinimalComplete) return false
 
-        val cents = explicitCurrencyAmountRegex.find(joined)?.groupValues?.getOrNull(1)?.let { BillMoney.parseToCents(it) }
-            ?: mergedLines.firstNotNullOfOrNull { line ->
-                val m = standaloneAmountRegex.matchEntire(line.trim()) ?: return@firstNotNullOfOrNull null
-                BillMoney.parseToCents(m.groupValues[1])
-            } ?: return false
+        val cents = PaymentReceipts.liveAmount(mergedLines) ?: return false
 
         val channel = if (pkg == BillTextParser.PKG_WECHAT) BillRecord.CHANNEL_WECHAT else BillRecord.CHANNEL_ALIPAY
         val detailKey = BillOcrEngine.resultDetailKey(joined)
@@ -2087,7 +2093,7 @@ class BillAccessibilityService : AccessibilityService() {
 
     // 实时无障碍严格排除「收款 / 退款 / 历史或已完成转账详情页（含转账时间/收款时间/账单详情/提醒对方收款/已收款）」
     private fun isIncomingOrHistoryLines(mergedLines: List<String>): Boolean =
-        mergedLines.any { line ->
+        PaymentReceipts.liveHistory(mergedLines) || mergedLines.any { line ->
             line.contains("待你确认收款") ||
                 line.contains("待你收款") ||
                 line.contains("请确认收款") ||
@@ -2188,7 +2194,7 @@ class BillAccessibilityService : AccessibilityService() {
             if (secureWatchRunnable != null) return
             val nextIdx = attemptIdx + 1
             if (inPaymentFlow && nextIdx < RETRY_DELAYS_MS.size && gen == currentRetryGen) {
-                val delta = (RETRY_DELAYS_MS[nextIdx] - RETRY_DELAYS_MS[attemptIdx]).coerceAtLeast(1_010L)
+                val delta = RETRY_DELAYS_MS[nextIdx] - RETRY_DELAYS_MS[attemptIdx]
                 scheduleAttempt(app, prefs, pkg, effectiveCls, nextIdx, gen, delta)
             }
         }
@@ -2227,16 +2233,15 @@ class BillAccessibilityService : AccessibilityService() {
         }
 
         val joined = mergedLines.joinToString(" ")
-        if (BillOcrEngine.hasUnpaidStatus(joined)) {
+        if (BillOcrEngine.hasUnpaidStatus(joined) || PaymentReceipts.invalidExpense(joined)) {
             scheduleNextRetryIfNeeded()
             return
         }
 
         // 1. 判定结果标记（涵盖支付成功页、转账待接收页、对方已收款页、以及极简「¥金额 + 完成」付款结果页）
-        val hasPaySuccess = mergedLines.any {
-            it.contains("支付成功") || it.contains("付款成功") || it.contains("交易成功")
-        }
+        val hasPaySuccess = PaymentReceipts.liveCompleted(mergedLines)
         val hasTransferMarker = hasTransferResultMarker(mergedLines)
+        if (!inPaymentFlow && !hasTransferMarker && PaymentReceipts.unsuitableScreenshot(mergedLines)) return
 
         // 2. 排除「输密码 / 输入转账金额 / 正在支付转圈中」——跳过本次并继续等待结果页画完！
         val isPrePayOrSpinner = !hasPaySuccess && !hasTransferMarker && isPrePayInputLines(mergedLines)
@@ -2262,12 +2267,8 @@ class BillAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 4. 提取金额：仅接受带两位小数(.XX)的明确金额，彻底杜绝把日期/单号/键盘整数误当成大额支出
-        val cents = explicitCurrencyAmountRegex.find(joined)?.groupValues?.getOrNull(1)?.let { BillMoney.parseToCents(it) }
-            ?: mergedLines.firstNotNullOfOrNull { line ->
-                val m = standaloneAmountRegex.matchEntire(line.trim()) ?: return@firstNotNullOfOrNull null
-                BillMoney.parseToCents(m.groupValues[1])
-            }
+        // 4. 实付字段优先，金额冲突则等待下一帧。
+        val cents = PaymentReceipts.liveAmount(mergedLines)
 
         if (cents == null) {
             if (inPaymentFlow && prefs.a11yOcrAssist) {

@@ -13,4 +13,19 @@
         <item name="android:autoSizeMaxTextSize">12sp</item>
         <item name="android:autoSizeStepGranularity">1sp</item>
     </style>
+    <style name="CalendarMonthArrow" parent="CalendarWidgetCell">
+        <item name="android:layout_weight">0.45</item>
+        <item name="android:autoSizeMaxTextSize">26sp</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:visibility">gone</item>
+    </style>
+    <style name="CalendarPrevious" parent="CalendarMonthArrow">
+        <item name="android:text">‹</item>
+        <item name="android:contentDescription">@string/calendar_previous</item>
+    </style>
+    <style name="CalendarNext" parent="CalendarMonthArrow">
+        <item name="android:text">›</item>
+        <item name="android:contentDescription">@string/calendar_next</item>
+    </style>
 </resources>

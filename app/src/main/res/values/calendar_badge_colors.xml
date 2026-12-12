@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="calendar_badge_ink">#704AC9</color>
+    <color name="calendar_badge_ink_light">#E3D5FF</color>
+</resources>

@@ -23,13 +23,17 @@ internal data class CountdownConfig(
         val id = eventId ?: return CountdownTarget(title, date)
         val item = items.firstOrNull { it.id == id } ?: return null
         val upcoming = if (item.annual) CalendarOccurrences.nextOnOrAfter(item, today) else null
-        return CountdownTarget(item.title, upcoming ?: item.date, item.isSpecial)
+        return CountdownTarget(item.title, upcoming ?: item.date, item.kind)
     }
 }
 
-internal data class CountdownTarget(val title: String, val date: LocalDate, val isSpecial: Boolean = false) {
+internal data class CountdownTarget(val title: String, val date: LocalDate, val kind: CalendarKind = CalendarKind.EVENT) {
     fun daysFrom(today: LocalDate): Long = date.toEpochDay() - today.toEpochDay()
-    fun displayTitle(showSpecial: Boolean): String = if (showSpecial && isSpecial) "特殊 · $title" else title
+    fun displayTitle(showSpecial: Boolean, showDates: Boolean): String = when (kind) {
+        CalendarKind.SPECIAL_EVENT -> if (showSpecial) "${kind.label} · $title" else title
+        CalendarKind.SPECIAL_DATE -> if (showDates) "${kind.label} · $title" else title
+        CalendarKind.EVENT -> title
+    }
 }
 
 internal class CountdownPrefs(ctx: Context) {
@@ -81,14 +85,15 @@ internal object CalendarCountdownWidget {
         action: CalendarWidgetTapAction,
         type: CalendarWidgetType,
         dayLabels: (LocalDate) -> CalendarDayLabels,
-        showSpecial: Boolean
+        showSpecial: Boolean,
+        showDates: Boolean
     ) {
         val prefs = CountdownPrefs(ctx)
         ids.forEach { id ->
             val config = prefs.load(id)
             val target = config?.resolve(items, today)
             val views = RemoteViews(ctx.packageName, type.layout)
-            views.setInt(R.id.calendar_widget_body, "setBackgroundColor", background)
+            views.calendarBackground(background)
             views.setTextColor(R.id.countdown_title, colors.onSurface.toArgb())
             views.setTextColor(R.id.countdown_days, colors.onPrimaryContainer.toArgb())
             views.setTextColor(R.id.countdown_date, colors.onSurfaceVariant.toArgb())
@@ -113,7 +118,7 @@ internal object CalendarCountdownWidget {
                 val caption = listOfNotNull(labels.lunar?.label(), labels.holidayCaption).joinToString(" · ")
                 val dateText = target.date.format(dateFormat)
                 val tap = CalendarLinks.widgetTap(ctx, target.date, action)
-                val title = target.displayTitle(showSpecial)
+                val title = target.displayTitle(showSpecial, showDates)
                 views.setTextViewText(R.id.countdown_title, title)
                 views.setTextViewText(R.id.countdown_days, daysText)
                 views.setTextViewText(R.id.countdown_date, if (caption.isEmpty()) dateText else "$dateText\n$caption")

@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -145,7 +144,8 @@ private fun CalendarPageContent(
     val month = YearMonth.from(selected)
     var lunar by remember { mutableStateOf(prefs.showLunar) }
     var holidays by remember { mutableStateOf(prefs.showHolidays) }
-    var showSpecial by remember { mutableStateOf(prefs.showSpecialActivities) }
+    var showDates by remember { mutableStateOf(prefs.showSpecialDates) }
+    var showSpecial by remember { mutableStateOf(prefs.showSpecialEvents) }
     var showTodos by remember { mutableStateOf(prefs.showTodos) }
     var options by remember { mutableStateOf(false) }
     var browseDate by remember { mutableStateOf(false) }
@@ -252,10 +252,14 @@ private fun CalendarPageContent(
                 lunar = !lunar
                 prefs.showLunar = lunar
             }, { Text("农历") })
+            FilterChip(showDates, {
+                showDates = !showDates
+                prefs.showSpecialDates = showDates
+            }, { Text(CalendarKind.SPECIAL_DATE.label) })
             FilterChip(showSpecial, {
                 showSpecial = !showSpecial
-                prefs.showSpecialActivities = showSpecial
-            }, { Text("特殊活动") })
+                prefs.showSpecialEvents = showSpecial
+            }, { Text(CalendarKind.SPECIAL_EVENT.label) })
             Box {
                 TextButton(onClick = { options = true }, modifier = Modifier.width(36.dp),
                     contentPadding = PaddingValues(0.dp)) {
@@ -316,8 +320,8 @@ private fun CalendarPageContent(
                     val marks = remember(displayedOccurrences, todos) {
                         displayedOccurrences.mapTo(HashSet(todos.keys)) { it.date }
                     }
-                    val specialLabels = remember(displayedOccurrences, showSpecial) {
-                        CalendarOccurrences.specialLabels(displayedOccurrences, showSpecial)
+                    val specialLabels = remember(displayedOccurrences, showSpecial, showDates) {
+                        CalendarOccurrences.specialLabels(displayedOccurrences, showSpecial, showDates)
                     }
                     MonthCells(displayedGrid, selected, displayedMonth, lunar, holidays, marks, layout.spacious,
                         dayHeight = layout.dayHeight, enabled = displayedMonth == month && !saving,
@@ -350,9 +354,9 @@ private fun CalendarPageContent(
                     }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(item.minute?.let(::formatCalendarMinute) ?: "全天", Modifier.width(53.dp), color = MaterialTheme.colorScheme.primary)
                         Text(item.title, Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                        Text(item.displayKind(showSpecial) + if (item.annual) " · 每年" else "",
+                        Text(item.kind.label + if (item.annual) " · 每年" else "",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (showSpecial && item.isSpecial) MaterialTheme.colorScheme.primary
+                            color = if (item.priority(showSpecial, showDates) > 0) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -473,7 +477,7 @@ private fun MonthCells(
                     .clickable(enabled = enabled && day.year in CalendarDates.supportedYears) { onDay(day) }
                     .semantics {
                         contentDescription = listOfNotNull(day.format(wholeDate), secondary,
-                            special?.let { "特殊活动 $it" } ?: "有事项".takeIf { day in marks }).joinToString("，")
+                            special ?: "有事项".takeIf { day in marks }).joinToString("，")
                     },
                     contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -550,12 +554,7 @@ internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftC
                             Modifier.weight(1f).heightIn(min = 40.dp).clip(RoundedCornerShape(9.dp))
                                 .background(if (selected) colors.primaryContainer else Color.Transparent)
                                 .selectable(selected, enabled = !saving, role = Role.RadioButton) {
-                                    if (!selected) onDraftChange(draft.copy(
-                                        kind = kind,
-                                        minute = null,
-                                        annual = kind != CalendarKind.EVENT,
-                                        reminder = 540
-                                    ))
+                                    if (!selected) onDraftChange(draft.withKind(kind))
                                 }
                                 .padding(horizontal = 4.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
@@ -584,17 +583,6 @@ internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftC
                         disabledIndicatorColor = Color.Transparent
                     )
                 )
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
-                        .toggleable(
-                            value = draft.isSpecial, enabled = !saving, role = Role.Switch,
-                            onValueChange = { onDraftChange(draft.copy(isSpecial = it)) }
-                        ).padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("设为特殊活动", Modifier.weight(1f), style = text.bodyMedium)
-                    Switch(checked = draft.isSpecial, onCheckedChange = null, enabled = !saving)
-                }
                 val reminder: @Composable () -> Unit = {
                     Box {
                         val label = when {
@@ -611,7 +599,7 @@ internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftC
                                 onDraftChange(draft.copy(reminder = null))
                                 reminderMenu = false
                             })
-                            if (draft.kind == CalendarKind.EVENT && draft.minute != null) {
+                            if (draft.kind != CalendarKind.SPECIAL_DATE && draft.minute != null) {
                                 listOf(0, 5, 15, 30, 60, 1440).forEach { minutes ->
                                     DropdownMenuItem(
                                         text = { Text(if (minutes == 0) "准时" else "提前 $minutes 分钟") },
@@ -631,7 +619,7 @@ internal fun CalendarEditor(initial: CalendarItem, draft: CalendarItem, onDraftC
                     }
                 }
                 val timing: @Composable () -> Unit = {
-                    if (draft.kind == CalendarKind.EVENT) {
+                    if (draft.kind != CalendarKind.SPECIAL_DATE) {
                         CalendarEditorValue("时间", draft.minute?.let(::formatCalendarMinute) ?: "全天", !saving,
                             icon = { CalendarEditorClock(colors.primary) }) { timePicker = true }
                     } else {

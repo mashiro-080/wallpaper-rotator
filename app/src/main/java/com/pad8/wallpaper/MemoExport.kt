@@ -325,12 +325,10 @@ object MemoLongImageExporter {
  */
 object MemoBackupManager {
 
-    fun exportZip(ctx: Context, outStream: OutputStream): Pair<Boolean, String> {
+    fun exportZip(ctx: Context, openTarget: () -> OutputStream?): Pair<Boolean, String> {
         return try {
             val repo = MemoRepo.get(ctx)
-            val (todos, memos, cats) = synchronized(repo) {
-                Triple(repo.loadTodos(), repo.loadMemos(), repo.loadCategories())
-            }
+            val (todos, memos, cats) = repo.backupSnapshot()
 
             val root = JSONObject()
             root.put("version", 1)
@@ -382,6 +380,7 @@ object MemoBackupManager {
             root.put("memos", memoArr)
 
             var packedImages = 0
+            val outStream = openTarget() ?: return false to "无法打开导出目标文件"
             ZipOutputStream(outStream).use { zos ->
                 zos.putNextEntry(ZipEntry("memo_backup.json"))
                 zos.write(root.toString(2).toByteArray(Charsets.UTF_8))
@@ -445,6 +444,10 @@ object MemoBackupManager {
             val raw = jsonText ?: return false to "备份包中未找到 memo_backup.json"
             val root = JSONObject(raw)
 
+            val sections = listOf("categories", "todos", "memos")
+            if (sections.none { root.has(it) } || sections.any { root.has(it) && root.optJSONArray(it) == null }) {
+                return false to "导入失败：记事备份清单格式不正确"
+            }
             val incomingCats = ArrayList<MemoCategory>()
             val cArr = root.optJSONArray("categories")
             if (cArr != null) {

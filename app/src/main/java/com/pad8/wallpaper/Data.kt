@@ -395,15 +395,15 @@ class Prefs(ctx: Context) {
 
     /** 启动方式为 fixed 时的目标模块（0=壁纸, 1=记事, 2=记账, 3=设置, 4=日历） */
     var launchFixedPage: Int
-        get() = sp.getInt("launchFixedPage", 0).coerceIn(0, 4)
+        get() = AppModule.fromId(sp.getInt("launchFixedPage", 0)).id
         set(v) {
-            sp.edit().putInt("launchFixedPage", v.coerceIn(0, 4)).apply()
+            sp.edit().putInt("launchFixedPage", AppModule.fromId(v).id).apply()
         }
 
     /** 最近一次停留的模块（供 launchMode=last 使用） */
     var lastVisitedPage: Int
-        get() = sp.getInt("lastVisitedPage", 0).coerceIn(0, 4)
+        get() = AppModule.fromId(sp.getInt("lastVisitedPage", 0)).id
         set(v) {
-            sp.edit().putInt("lastVisitedPage", v.coerceIn(0, 4)).apply()
+            sp.edit().putInt("lastVisitedPage", AppModule.fromId(v).id).apply()
         }
 }

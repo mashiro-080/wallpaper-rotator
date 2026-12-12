@@ -12,8 +12,17 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
 
-internal enum class CalendarKind(val label: String) {
-    EVENT("行程"), BIRTHDAY("生日"), ANNIVERSARY("纪念日")
+internal enum class CalendarKind(val label: String, val priority: Int) {
+    EVENT("行程", 0), SPECIAL_DATE("特殊日期", 1), SPECIAL_EVENT("特殊行程", 2);
+
+    companion object {
+        // 旧版日期即使勾选过特殊活动，仍保留每年重复和农历语义。
+        fun restore(name: String, marked: Boolean): CalendarKind = when (name) {
+            "BIRTHDAY", "ANNIVERSARY" -> SPECIAL_DATE
+            "EVENT" -> if (marked) SPECIAL_EVENT else EVENT
+            else -> valueOf(name)
+        }
+    }
 }
 
 internal data class CalendarItem(
@@ -24,11 +33,21 @@ internal data class CalendarItem(
     val lunar: Boolean,
     val annual: Boolean,
     val minute: Int?,
-    val reminder: Int?,
-    val isSpecial: Boolean = false
+    val reminder: Int?
 ) {
-    fun displayKind(showSpecial: Boolean): String =
-        if (showSpecial && isSpecial) "特殊 · ${kind.label}" else kind.label
+    fun withKind(next: CalendarKind): CalendarItem {
+        if (next == kind) return this
+        if (next != CalendarKind.SPECIAL_DATE && kind != CalendarKind.SPECIAL_DATE) return copy(kind = next)
+        // 行程的提前分钟数不能当作全天提醒时刻。
+        return copy(kind = next, minute = null, annual = next == CalendarKind.SPECIAL_DATE,
+            reminder = if (minute == null) reminder else reminder?.let { 540 })
+    }
+
+    fun priority(showEvents: Boolean, showDates: Boolean): Int = when (kind) {
+        CalendarKind.SPECIAL_EVENT -> if (showEvents) kind.priority else 0
+        CalendarKind.SPECIAL_DATE -> if (showDates) kind.priority else 0
+        CalendarKind.EVENT -> 0
+    }
 
     // 有具体时间的行程记录提前分钟数；全天事项记录当天的本地分钟数。
     fun reminderAt(day: LocalDate, zone: ZoneId): Long? {
@@ -45,7 +64,10 @@ internal fun newCalendarDraft(day: LocalDate) =
 internal data class CalendarOccurrence(val item: CalendarItem, val date: LocalDate)
 
 internal object CalendarOccurrences {
-    private val order = compareBy<CalendarOccurrence>({ it.date }, { it.item.minute ?: -1 }, { it.item.title })
+    private val order = compareBy<CalendarOccurrence> { it.date }
+        .thenByDescending { it.item.kind.priority }
+        .thenBy { it.item.minute ?: -1 }
+        .thenBy { it.item.title }
 
     private fun dates(item: CalendarItem, firstYear: Int, lastYear: Int): Sequence<LocalDate> {
         if (!item.annual) return sequenceOf(item.date)
@@ -67,13 +89,16 @@ internal object CalendarOccurrences {
                 .map { CalendarOccurrence(item, it) }
         }.sortedWith(order).toList()
 
-    fun specialLabels(occurrences: List<CalendarOccurrence>, showSpecial: Boolean): Map<LocalDate, String> {
-        if (!showSpecial) return emptyMap()
-        return occurrences.filter { it.item.isSpecial }.groupBy { it.date }.mapValues { (_, events) ->
-            val item = events.first().item
-            val label = if (item.kind == CalendarKind.EVENT) item.title.replace('\n', ' ').replace('\r', ' ') else item.kind.label
-            if (events.size == 1) label else "$label +${events.size - 1}"
-        }
+    fun specialLabels(
+        occurrences: List<CalendarOccurrence>, showEvents: Boolean, showDates: Boolean
+    ): Map<LocalDate, String> {
+        if (!showEvents && !showDates) return emptyMap()
+        return occurrences.filter { it.item.priority(showEvents, showDates) > 0 }
+            .groupBy { it.date }.mapValues { (_, events) ->
+                val item = events.maxBy { it.item.priority(showEvents, showDates) }.item
+                val label = item.title.replace('\n', ' ').replace('\r', ' ')
+                if (events.size == 1) label else "$label +${events.size - 1}"
+            }
     }
 
     fun next(item: CalendarItem, after: Long, zone: ZoneId): CalendarOccurrence? {
@@ -100,6 +125,12 @@ internal class CalendarRepo private constructor(private val app: Context) {
     private var cache: List<CalendarItem>? = null
 
     @Synchronized
+    internal fun invalidateLan() {
+        cache = null
+        changed.value++
+    }
+
+    @Synchronized
     fun load(): List<CalendarItem>? {
         cache?.let { return it }
         return try {
@@ -108,11 +139,10 @@ internal class CalendarRepo private constructor(private val app: Context) {
                 List(rows.length()) { i ->
                     val row = rows.getJSONObject(i)
                     CalendarItem(
-                        row.getString("id"), row.getString("title"), CalendarKind.valueOf(row.getString("kind")),
+                        row.getString("id"), row.getString("title"), CalendarKind.restore(row.getString("kind"), row.optBoolean("special")),
                         LocalDate.ofEpochDay(row.getLong("date")), row.optBoolean("lunar"), row.optBoolean("annual"),
                         row.optInt("minute", -1).takeIf { it in 0..1439 },
-                        row.optInt("reminder", -1).takeIf { it >= 0 },
-                        row.optBoolean("special", false)
+                        row.optInt("reminder", -1).takeIf { it >= 0 }
                     )
                 }
             }
@@ -147,8 +177,7 @@ internal class CalendarRepo private constructor(private val app: Context) {
             items.forEach { item ->
                 rows.put(JSONObject().put("id", item.id).put("title", item.title).put("kind", item.kind.name)
                     .put("date", item.date.toEpochDay()).put("lunar", item.lunar).put("annual", item.annual)
-                    .put("minute", item.minute ?: -1).put("reminder", item.reminder ?: -1)
-                    .put("special", item.isSpecial))
+                    .put("minute", item.minute ?: -1).put("reminder", item.reminder ?: -1))
             }
             writeAtomicJson(file, rows.toString())
             cache = items
@@ -181,6 +210,21 @@ internal enum class CalendarWidgetTapAction(val label: String) {
 internal class CalendarPrefs(ctx: Context) {
     private val app = ctx.applicationContext
     private val prefs = app.getSharedPreferences("calendar_prefs", Context.MODE_PRIVATE)
+    var specialEventColor: String
+        get() = prefs.getString("special_color", "").orEmpty()
+        set(value) = updateColor("special_color", value)
+    var specialDateColor: String
+        get() = prefs.getString("anniversary_color", "sakura") ?: "sakura"
+        set(value) = updateColor("anniversary_color", value)
+    var showSpecialDates: Boolean
+        get() = prefs.getBoolean("widget_anniversaries", true)
+        set(value) = updateDisplay("widget_anniversaries", value)
+
+    private fun updateColor(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+        CalendarWidgets.refreshSoon(app)
+    }
+
     var widgetBackground: CalendarWidgetBackground
         get() {
             val saved = prefs.getString("widget_background", null)
@@ -204,7 +248,7 @@ internal class CalendarPrefs(ctx: Context) {
     var showTodos: Boolean
         get() = prefs.getBoolean("todos", true)
         set(value) = updateDisplay("todos", value)
-    var showSpecialActivities: Boolean
+    var showSpecialEvents: Boolean
         get() = prefs.getBoolean("special_activities", true)
         set(value) = updateDisplay("special_activities", value)
 

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/widget_clip_bg" android:clipToOutline="true">
+    <LinearLayout android:id="@+id/calendar_widget_body"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:orientation="vertical" android:paddingHorizontal="7dp" android:paddingVertical="6dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+            android:layout_weight="1.2" android:paddingHorizontal="5dp" android:orientation="horizontal">
+            <TextView android:id="@+id/calendar_widget_title" style="@style/CalendarWidgetCell"
+                android:autoSizeMaxTextSize="26sp" android:gravity="start|center_vertical"
+                android:maxLines="1" android:textStyle="bold" />
+            <TextView android:id="@+id/calendar_previous" style="@style/CalendarPrevious" />
+            <TextView android:id="@+id/calendar_next" style="@style/CalendarNext" />
+            <TextView android:id="@+id/calendar_widget_detail" style="@style/CalendarWidgetCell"
+                android:autoSizeMaxTextSize="14sp" android:gravity="end|center_vertical" android:maxLines="1" />
+        </LinearLayout>
+        <include layout="@layout/calendar_widget_week" android:layout_width="match_parent"
+            android:layout_height="0dp" android:layout_weight="0.8" />
+        <LinearLayout android:id="@+id/calendar_widget_rows"
+            android:layout_width="match_parent" android:layout_height="0dp"
+            android:layout_weight="9" android:orientation="vertical" />
+    </LinearLayout>
+    <include layout="@layout/calendar_border" />
+</FrameLayout>

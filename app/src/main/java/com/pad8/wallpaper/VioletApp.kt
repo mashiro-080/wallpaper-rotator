@@ -27,6 +27,7 @@ class VioletApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        runCatching { recoverLan(this) }.onFailure { AppLog.d(this, "lan", "恢复同步写入失败", it) }
         runCatching { BillScreenshotObserver.syncRegistration(this) }
     }
 

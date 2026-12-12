@@ -2797,7 +2797,7 @@ fun BillSettingsCard(onShowMessage: (String) -> Unit) {
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
                         val json = repo.exportBackupJson()
-                        ctx.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                        requireNotNull(ctx.contentResolver.openOutputStream(uri)).use { it.write(json.toByteArray(Charsets.UTF_8)) }
                         true
                     }.getOrDefault(false)
                 }
@@ -3343,7 +3343,11 @@ private fun BillCategoryManagerDialog(
                     onClick = {
                         val n = rn.trim()
                         editingCat = null
-                        scope.launch(Dispatchers.IO) { repo.renameCategory(cat.id, n) }
+                        scope.launch {
+                            if (!withContext(Dispatchers.IO) { repo.renameCategory(cat.id, n) }) {
+                                onShowMessage("种类改名失败，请检查运行日志")
+                            }
+                        }
                     }
                 ) { Text("保存") }
             },

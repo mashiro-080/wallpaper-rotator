@@ -14,23 +14,29 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -71,6 +77,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -80,10 +87,13 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -95,13 +105,17 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -489,7 +503,8 @@ fun MemoPage(
     fun toggleCalendarTodo(item: CalendarTodo) {
         scope.launch {
             val saved = withContext(Dispatchers.IO) { CalendarTodos.toggle(ctx, item.key) }
-            if (!saved) onShowMessage("今日行程已变化或保存失败，请重试")
+            if (saved) TodoWidgetCore.scheduleFastRefresh(ctx)
+            else onShowMessage("今日行程已变化或保存失败，请重试")
         }
     }
 
@@ -1436,9 +1451,12 @@ internal fun MemoEditorDialog(
 ) {
     val ctx = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf(initial?.title ?: "") }
-    var content by remember { mutableStateOf(initial?.content ?: "") }
-    var extraContent by remember { mutableStateOf(initial?.extraContent ?: "") }
+    var titleField by remember { mutableStateOf(TextFieldValue(initial?.title.orEmpty())) }
+    var contentField by remember { mutableStateOf(TextFieldValue(initial?.content.orEmpty())) }
+    var detailsField by remember { mutableStateOf(TextFieldValue(initial?.extraContent.orEmpty())) }
+    val title = titleField.text
+    val content = contentField.text
+    val extraContent = detailsField.text
     var pinned by remember { mutableStateOf(initial?.pinned ?: false) }
     var catId by remember { mutableStateOf(initial?.categoryId ?: defaultCategoryId) }
     var images by remember { mutableStateOf(initial?.images ?: emptyList()) }
@@ -1451,10 +1469,6 @@ internal fun MemoEditorDialog(
     var importingImages by remember { mutableStateOf(false) }
     var exportingImg by remember { mutableStateOf(false) }
     var editorBannerMsg by remember { mutableStateOf<String?>(null) }
-    var editorViewportHeight by remember { mutableStateOf(0) }
-    val tailPadding = with(LocalDensity.current) {
-        (editorViewportHeight.toDp() / 2).coerceAtLeast(72.dp)
-    }
     // 记账导出的明细正文清空后仍然可以继续输入。
     val hasDetails = initial?.extraContent?.isNotEmpty() == true || extraContent.isNotEmpty()
 
@@ -1554,6 +1568,11 @@ internal fun MemoEditorDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val editorScroll = rememberScrollState()
+        val viewport = remember(editorScroll) { MemoEditorViewport(editorScroll) }
+        val density = LocalDensity.current
+        val keyboardVisible = WindowInsets.ime.getBottom(density) > 0
+        val tailPadding = with(density) { (viewport.height.toDp() / 2).coerceAtLeast(72.dp) }
         Surface(
             color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.fillMaxSize()
@@ -1778,15 +1797,7 @@ internal fun MemoEditorDialog(
                     }
                 }
 
-                // 主书写与阅读画布（占满全屏剩余空间）
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .onSizeChanged { editorViewportHeight = it.height }
-                        .verticalScroll(rememberScrollState()),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
+                MemoEditorScrollColumn(viewport, Modifier.weight(1f)) {
                     Column(
                         modifier = Modifier
                             .widthIn(max = if (wide) 800.dp else Dp.Infinity)
@@ -1799,30 +1810,26 @@ internal fun MemoEditorDialog(
                             )
                     ) {
                         // 无边框大号标题
-                        BasicTextField(
-                            value = title,
-                            onValueChange = { title = it.replace("\n", " ") },
+                        MemoCaretField(
+                            value = titleField,
+                            onValueChange = { titleField = it.copy(text = it.text.replace('\n', ' ')) },
+                            viewport = viewport,
+                            keyboardVisible = keyboardVisible,
                             textStyle = TextStyle(
                                 fontSize = if (wide) 28.sp else 24.sp,
                                 lineHeight = if (wide) 36.sp else 32.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             modifier = Modifier.fillMaxWidth(),
-                            decorationBox = { inner ->
-                                Box(Modifier.fillMaxWidth()) {
-                                    if (title.isEmpty()) {
-                                        Text(
-                                            text = "标题",
-                                            fontSize = if (wide) 28.sp else 24.sp,
-                                            lineHeight = if (wide) 36.sp else 32.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
-                                        )
-                                    }
-                                    inner()
-                                }
+                            placeholder = {
+                                Text(
+                                    text = "标题",
+                                    fontSize = if (wide) 28.sp else 24.sp,
+                                    lineHeight = if (wide) 36.sp else 32.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                )
                             }
                         )
 
@@ -1917,15 +1924,16 @@ internal fun MemoEditorDialog(
                         Spacer(Modifier.height(18.dp))
 
                         // 无边框全幅正文输入区（有下方图表与明细时自适应内容高度，纯文字时给足 460dp 点击区）
-                        BasicTextField(
-                            value = content,
-                            onValueChange = { content = it },
+                        MemoCaretField(
+                            value = contentField,
+                            onValueChange = { contentField = it },
+                            viewport = viewport,
+                            keyboardVisible = keyboardVisible,
                             textStyle = TextStyle(
                                 fontSize = if (wide) 17.sp else 16.sp,
                                 lineHeight = if (wide) 29.sp else 27.sp,
                                 color = MaterialTheme.colorScheme.onSurface
                             ),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(
@@ -1935,18 +1943,13 @@ internal fun MemoEditorDialog(
                                         else -> 220.dp
                                     }
                                 ),
-                            decorationBox = { inner ->
-                                Box(Modifier.fillMaxWidth()) {
-                                    if (content.isEmpty()) {
-                                        Text(
-                                            text = "开始书写...",
-                                            fontSize = if (wide) 17.sp else 16.sp,
-                                            lineHeight = if (wide) 29.sp else 27.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
-                                        )
-                                    }
-                                    inner()
-                                }
+                            placeholder = {
+                                Text(
+                                    text = "开始书写...",
+                                    fontSize = if (wide) 17.sp else 16.sp,
+                                    lineHeight = if (wide) 29.sp else 27.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+                                )
                             }
                         )
 
@@ -2099,15 +2102,16 @@ internal fun MemoEditorDialog(
                         // 环形图下方的大类明细正文（记账生成备忘录专属结构，同样支持自由编辑）
                         if (hasDetails) {
                             Spacer(Modifier.height(14.dp))
-                            BasicTextField(
-                                value = extraContent,
-                                onValueChange = { extraContent = it },
+                            MemoCaretField(
+                                value = detailsField,
+                                onValueChange = { detailsField = it },
+                                viewport = viewport,
+                                keyboardVisible = keyboardVisible,
                                 textStyle = TextStyle(
                                     fontSize = if (wide) 16.sp else 15.sp,
                                     lineHeight = if (wide) 27.sp else 25.sp,
                                     color = MaterialTheme.colorScheme.onSurface
                                 ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 160.dp)
@@ -2163,6 +2167,92 @@ internal fun MemoEditorDialog(
             }
         }
     }
+}
+
+private class MemoEditorViewport(val scroll: ScrollState) {
+    var height by mutableStateOf(0)
+    var coordinates by mutableStateOf<LayoutCoordinates?>(null)
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+private object MemoCaretBringIntoViewSpec : BringIntoViewSpec {
+    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float = 0f
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MemoEditorScrollColumn(
+    viewport: MemoEditorViewport,
+    modifier: Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    // 正文可能比视口长很多，避让由光标矩形驱动，避免将整块输入区拉到底。
+    CompositionLocalProvider(LocalBringIntoViewSpec provides MemoCaretBringIntoViewSpec) {
+        Column(
+            modifier = modifier.fillMaxWidth()
+                .onSizeChanged { viewport.height = it.height }
+                .onGloballyPositioned { viewport.coordinates = it }
+                .verticalScroll(viewport.scroll),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun MemoCaretField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    viewport: MemoEditorViewport,
+    keyboardVisible: Boolean,
+    textStyle: TextStyle,
+    modifier: Modifier = Modifier,
+    placeholder: (@Composable () -> Unit)? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var field by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    val editor = viewport.coordinates
+    val visibleHeight = viewport.height
+    val gap = with(LocalDensity.current) { 12.dp.roundToPx() }
+
+    LaunchedEffect(value, focused, keyboardVisible, layout, field, editor, visibleHeight, gap) {
+        if (!focused || !keyboardVisible) return@LaunchedEffect
+        val textLayout = layout ?: return@LaunchedEffect
+        if (textLayout.layoutInput.text.text != value.text) return@LaunchedEffect
+        val fieldCoordinates = field ?: return@LaunchedEffect
+        val viewportCoordinates = editor ?: return@LaunchedEffect
+        withFrameNanos { }
+        if (!fieldCoordinates.isAttached || !viewportCoordinates.isAttached) return@LaunchedEffect
+        val fieldTop = viewportCoordinates.localPositionOf(fieldCoordinates, Offset.Zero).y
+        val caretBottom = fieldTop + textLayout.getCursorRect(value.selection.end).bottom
+        val scroll = viewport.scroll
+        val position = scroll.value
+        val target = memoCaretScrollTarget(position, scroll.maxValue, caretBottom, visibleHeight, gap)
+        if (target > position) scroll.scrollTo(target)
+    }
+
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        textStyle = textStyle,
+        onTextLayout = { layout = it },
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        decorationBox = { inner ->
+            Box(Modifier.fillMaxWidth().onGloballyPositioned { field = it }) {
+                if (value.text.isEmpty()) placeholder?.invoke()
+                inner()
+            }
+        }
+    )
+}
+
+internal fun memoCaretScrollTarget(scroll: Int, maxScroll: Int, caretBottom: Float, height: Int, gap: Int): Int {
+    if (height <= 0 || maxScroll <= scroll || !caretBottom.isFinite()) return scroll
+    val visibleBottom = height - gap.coerceIn(0, height / 3)
+    val hidden = kotlin.math.ceil((caretBottom - visibleBottom).coerceAtLeast(0f)).toInt()
+    return scroll + hidden.coerceAtMost(maxScroll - scroll)
 }
 
 /** 放在「设置」页里的待办桌面小组件外观设置卡（不打扰记事页主视觉） */
@@ -2244,6 +2334,7 @@ fun TodoWidgetSettingsCard() {
                     onValueChange = { opacity = it.toInt() },
                     onValueChangeFinished = {
                         wPrefs.opacity = opacity
+                        if (CalendarPrefs(ctx).widgetBackground == CalendarWidgetBackground.FROSTED) CalendarWidgets.refreshSoon(ctx)
                         applyChange()
                     },
                     valueRange = 0f..85f
@@ -2295,6 +2386,7 @@ fun TodoWidgetSettingsCard() {
                         onClick = {
                             textTheme = key
                             wPrefs.textTheme = key
+                            if (CalendarPrefs(ctx).widgetBackground == CalendarWidgetBackground.FROSTED) CalendarWidgets.refreshSoon(ctx)
                             applyChange()
                         },
                         label = { Text(label) },
@@ -2369,9 +2461,7 @@ fun MemoBackupSettingsCard(onShowMessage: (String) -> Unit) {
             scope.launch {
                 val res = withContext(Dispatchers.IO) {
                     runCatching {
-                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                            MemoBackupManager.exportZip(ctx, out)
-                        } ?: (false to "无法打开导出目标文件")
+                        MemoBackupManager.exportZip(ctx) { ctx.contentResolver.openOutputStream(uri) }
                     }.getOrElse { false to "导出失败：${it.message}" }
                 }
                 busy = false

@@ -156,16 +156,22 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
     val memoActions = remember { MemoPageActions() }
     val billActions = remember { BillPageActions() }
 
+    val current = AppModule.fromId(page)
+    fun selectModule(target: AppModule) {
+        if (target == AppModule.WALLPAPER || showHub) showGroups = false
+        page = target.id
+        if (prefs.lastVisitedPage != target.id) prefs.lastVisitedPage = target.id
+        showHub = false
+    }
+
     LaunchedEffect(calendarOpen) {
         if (calendarOpen != null) {
-            showHub = false
-            page = 4
-            prefs.lastVisitedPage = 4
+            selectModule(AppModule.CALENDAR)
         }
     }
 
     BackHandler(enabled = !showHub) {
-        if (page == 0 && showGroups) {
+        if (current == AppModule.WALLPAPER && showGroups) {
             showGroups = false
         } else {
             showHub = true
@@ -216,8 +222,13 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
     }
 
     /** 壁纸库在 IO 线程读，状态回到主线程再赋值（避免后台线程直接写 Compose 状态） */
+    val reloadVersion = remember { java.util.concurrent.atomic.AtomicLong() }
+    var libraryLoaded by remember { mutableStateOf(false) }
     suspend fun reload() {
-        val (l, g) = withContext(Dispatchers.IO) { repo.load() to repo.loadGroups() }
+        val version = reloadVersion.incrementAndGet()
+        val (l, g) = withContext(Dispatchers.IO) { synchronized(repo) { repo.load() to repo.loadGroups() } }
+        if (version != reloadVersion.get()) return
+        libraryLoaded = true
         list = l
         groups = g
     }
@@ -244,16 +255,39 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
 
     LaunchedEffect(Unit) {
         AppLog.d(ctx, "app", "打开 App")
-        reload()
         refresh()
-        withContext(Dispatchers.IO) { WidgetCore.refreshAll(ctx) }
+        WidgetCore.scheduleRefresh(ctx)
+    }
+
+    val needsLibrary = !showHub && (current == AppModule.WALLPAPER || current == AppModule.SETTINGS)
+    LaunchedEffect(needsLibrary) {
+        if (needsLibrary && !libraryLoaded) reload()
+    }
+
+    val logMutex = remember { kotlinx.coroutines.sync.Mutex() }
+    fun updateLog(clear: Boolean = false) {
+        showLog = true
+        scope.launch {
+            logMutex.lock()
+            try {
+                logText = withContext(Dispatchers.IO) {
+                    if (clear) {
+                        AppLog.clear(ctx)
+                        AppLog.d(ctx, "app", "日志已清空")
+                    }
+                    AppLog.read(ctx)
+                }
+            } finally {
+                logMutex.unlock()
+            }
+        }
     }
 
     // 改了设置就立刻生效，不再有「保存」按钮
     fun applyScheduleChange() {
         Scheduler.reschedule(ctx)
         refresh()
-        scope.launch { withContext(Dispatchers.IO) { WidgetCore.refreshAll(ctx) } }
+        WidgetCore.scheduleRefresh(ctx)
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -291,16 +325,18 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
         }
     }
 
-    val visible = if (selectedGroup == null) list else list.filter { it.groupId == selectedGroup }
+    val visible = remember(list, selectedGroup) {
+        selectedGroup?.let { id -> list.filter { it.groupId == id } } ?: list
+    }
     val currentWallpaperFile = currentFile?.let { File(File(ctx.filesDir, "wallpapers"), it) }
     val scheduleLabel = if (scheduleMode == "daily") "每天 " + clockText(dailyMinute)
     else "每 " + intervalLabel(intervalMinutes)
-    val scopeLabel = when {
-        scopeMode != "group" -> "全部壁纸 · ${list.size} 张"
-        else -> {
-            val g = groups.firstOrNull { it.id == scopeGroupId }
-            if (g == null) "全部壁纸 · 分组已删除"
-            else "分组「${g.name}」· ${list.count { it.groupId == g.id }} 张"
+    val scopeLabel = remember(scopeMode, scopeGroupId, list, groups) {
+        val group = groups.firstOrNull { it.id == scopeGroupId }
+        when {
+            scopeMode != "group" -> "全部壁纸 · ${list.size} 张"
+            group == null -> "全部壁纸 · 分组已删除"
+            else -> "分组「${group.name}」· ${list.count { it.groupId == group.id }} 张"
         }
     }
 
@@ -308,12 +344,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
         LaunchHubScreen(
             wide = wide,
             phone = phone,
-            onSelectModule = { target ->
-                page = target
-                showGroups = false
-                prefs.lastVisitedPage = target
-                showHub = false
-            }
+            onSelectModule = ::selectModule
         )
         return
     }
@@ -324,17 +355,12 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
         bottomBar = {
             if (!wide) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                    NavItems.forEach { item ->
-                        val i = item.pageIndex
+                    AppModule.ordered.forEach { item ->
                         NavigationBarItem(
-                            selected = page == i,
-                            onClick = {
-                                if (i == 0) showGroups = false
-                                page = i
-                                prefs.lastVisitedPage = i
-                            },
-                            icon = { Icon(item.icon, contentDescription = item.label) },
-                            label = { Text(item.label) },
+                            selected = current == item,
+                            onClick = { selectModule(item) },
+                            icon = { Icon(item.icon, contentDescription = item.title) },
+                            label = { Text(item.title) },
                             colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 selectedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -348,7 +374,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
             }
         },
         floatingActionButton = {
-            if (page == 0 && !showGroups) {
+            if (current == AppModule.WALLPAPER && !showGroups) {
                 ExtendedFloatingActionButton(
                     onClick = {
                         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -364,7 +390,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                         )
                     }
                 )
-            } else if (page == 1) {
+            } else if (current == AppModule.MEMO) {
                 ExtendedFloatingActionButton(
                     onClick = { memoActions.onFabClick() },
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -374,7 +400,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                         Text(if (memoActions.activeSubTab == 0) "新建待办" else "新建备忘")
                     }
                 )
-            } else if (page == 2) {
+            } else if (current == AppModule.BILL) {
                 ExtendedFloatingActionButton(
                     onClick = { billActions.onFabClick() },
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -393,17 +419,12 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
             if (wide) {
                 NavigationRail(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                     Spacer(Modifier.height(12.dp))
-                    NavItems.forEach { item ->
-                        val i = item.pageIndex
+                    AppModule.ordered.forEach { item ->
                         NavigationRailItem(
-                            selected = page == i,
-                            onClick = {
-                                if (i == 0) showGroups = false
-                                page = i
-                                prefs.lastVisitedPage = i
-                            },
-                            icon = { Icon(item.icon, contentDescription = item.label) },
-                            label = { Text(item.label) },
+                            selected = current == item,
+                            onClick = { selectModule(item) },
+                            icon = { Icon(item.icon, contentDescription = item.title) },
+                            label = { Text(item.title) },
                             colors = androidx.compose.material3.NavigationRailItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 selectedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -416,16 +437,17 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                 }
             }
             Box(Modifier.weight(1f)) {
-                when (page) {
-                    0 -> if (showGroups) {
+                when (current) {
+                    AppModule.WALLPAPER -> if (showGroups) {
+                        val grouped = remember(list) { list.groupBy { it.groupId } }
                         GroupsPage(
                             wide = wide,
                             phone = phone,
                             groups = groups,
                             allCount = list.size,
-                            ungroupedCount = list.count { it.groupId.isEmpty() },
-                            coverOf = { gid -> list.firstOrNull { it.groupId == gid } },
-                            countOf = { gid -> list.count { it.groupId == gid } },
+                            ungroupedCount = grouped[""].orEmpty().size,
+                            coverOf = { gid -> grouped[gid]?.firstOrNull() },
+                            countOf = { gid -> grouped[gid].orEmpty().size },
                             onBack = { showGroups = false },
                             onCreate = { name ->
                                 scope.launch {
@@ -486,21 +508,21 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                             onTap = { pendingSwitch = it }
                         )
                     }
-                    1 -> MemoPage(
+                    AppModule.MEMO -> MemoPage(
                         wide = wide,
                         phone = phone,
                         actions = memoActions,
                         onReturnHub = { showHub = true },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
-                    2 -> BillPage(
+                    AppModule.BILL -> BillPage(
                         wide = wide,
                         phone = phone,
                         actions = billActions,
                         onReturnHub = { showHub = true },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
-                    4 -> CalendarPage(
+                    AppModule.CALENDAR -> CalendarPage(
                         wide = wide,
                         openRequest = calendarOpen,
                         onOpenHandled = onCalendarOpenHandled,
@@ -508,12 +530,11 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                         onOpenTodo = { id ->
                             memoActions.openTodoId = id
                             memoActions.activeSubTab = 0
-                            page = 1
-                            prefs.lastVisitedPage = 1
+                            selectModule(AppModule.MEMO)
                         },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
-                    else -> SettingsPage(
+                    AppModule.SETTINGS -> SettingsPage(
                         wide = wide,
                         phone = phone,
                         accentKey = ThemeHolder.accentKey,
@@ -591,10 +612,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                             refresh()
                         },
                         onKeepAlive = { showKeepAlive = true },
-                        onLog = {
-                            logText = AppLog.read(ctx)
-                            showLog = true
-                        },
+                        onLog = { updateLog() },
                         onShowMessage = { msg -> scope.launch { snackbar.showSnackbar(msg) } }
                     )
                 }
@@ -658,8 +676,7 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
             },
             onOpenLog = {
                 showKeepAlive = false
-                logText = AppLog.read(ctx)
-                showLog = true
+                updateLog()
             },
             onTest = {
                 Scheduler.testIn(ctx, 30)
@@ -674,12 +691,8 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
         LogDialog(
             text = logText,
             onDismiss = { showLog = false },
-            onRefresh = { logText = AppLog.read(ctx) },
-            onClear = {
-                AppLog.clear(ctx)
-                AppLog.d(ctx, "app", "日志已清空")
-                logText = AppLog.read(ctx)
-            }
+            onRefresh = { updateLog() },
+            onClear = { updateLog(clear = true) }
         )
     }
 
@@ -765,7 +778,11 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
                     scope.launch {
                         val removed = withContext(Dispatchers.IO) {
                             val saved = repo.remove(target)
-                            if (saved && prefs.currentFile == target.fileName) prefs.currentFile = null
+                            if (saved && prefs.currentFile == target.fileName) {
+                                prefs.currentFile = null
+                                WidgetCore.scheduleRefresh(ctx)
+                                TodoWidgetCore.onWallpaperChanged(ctx)
+                            }
                             saved
                         }
                         if (!removed) {
@@ -785,8 +802,6 @@ internal fun AppScreen(calendarOpen: CalendarOpenRequest? = null, onCalendarOpen
     }
 }
 
-private data class NavItem(val pageIndex: Int, val label: String, val icon: ImageVector)
-
 private val CalendarNavIcon = ImageVector.Builder("Calendar", 24.dp, 24.dp, 24f, 24f).apply {
     path(fill = SolidColor(Color.Black), pathFillType = androidx.compose.ui.graphics.PathFillType.EvenOdd) {
         moveTo(7f, 2f); horizontalLineTo(9f); verticalLineTo(5f); horizontalLineTo(15f); verticalLineTo(2f)
@@ -797,13 +812,14 @@ private val CalendarNavIcon = ImageVector.Builder("Calendar", 24.dp, 24.dp, 24f,
     }
 }.build()
 
-private val NavItems = listOf(
-    NavItem(0, "壁纸", Icons.Filled.Home),
-    NavItem(1, "记事", MemoNavIcon),
-    NavItem(2, "记账", BillNavIcon),
-    NavItem(4, "日历", CalendarNavIcon),
-    NavItem(3, "设置", Icons.Filled.Settings)
-)
+private val AppModule.icon: ImageVector
+    get() = when (this) {
+        AppModule.WALLPAPER -> Icons.Filled.Home
+        AppModule.MEMO -> MemoNavIcon
+        AppModule.BILL -> BillNavIcon
+        AppModule.CALENDAR -> CalendarNavIcon
+        AppModule.SETTINGS -> Icons.Filled.Settings
+    }
 
 private val GroupBackIcon: ImageVector by lazy {
     ImageVector.Builder("GroupBack", 24.dp, 24.dp, 24f, 24f).apply {
@@ -877,19 +893,11 @@ private fun HubReturnButton(onClick: () -> Unit) {
 
 // ------------------------------------------------------------------ 极简纯净起始选择页（5 板块同画风看板娘）
 
-private data class HubEntrySpec(
-    val pageIndex: Int,
-    val title: String,
-    val subtitle: String,
-    val drawableRes: Int,
-    val lightTint: Color
-)
-
 @Composable
 private fun LaunchHubScreen(
     wide: Boolean,
     phone: Boolean,
-    onSelectModule: (Int) -> Unit
+    onSelectModule: (AppModule) -> Unit
 ) {
     val dark = isSystemInDarkTheme().let { sys ->
         when (ThemeHolder.appearance) {
@@ -921,16 +929,7 @@ private fun LaunchHubScreen(
     val dateFooter = remember(timeTick) {
         SimpleDateFormat("M月d日 · EEEE", Locale.CHINA).format(Date())
     }
-    val entries = remember {
-        listOf(
-            HubEntrySpec(0, "壁纸", "轮播与分组", R.drawable.mascot_wallpaper, Color(0xFFF1ECFD)),
-            HubEntrySpec(1, "记事", "待办与备忘", R.drawable.mascot_memo, Color(0xFFEBF0FD)),
-            HubEntrySpec(2, "记账", "支出与统计", R.drawable.mascot_bill, Color(0xFFFBEEF5)),
-            HubEntrySpec(3, "设置", "主题与偏好", R.drawable.mascot_settings, Color(0xFFF0EFF8)),
-            HubEntrySpec(4, "日历", "行程与日期", R.drawable.mascot_calendar, Color(0xFFEDE2FC))
-        )
-    }
-
+    val entries = AppModule.ordered
     val topGlow = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (dark) 0.28f else 0.42f)
     val bgColor = MaterialTheme.colorScheme.background
 
@@ -1008,7 +1007,7 @@ private fun LaunchHubScreen(
                             dark = dark,
                             tall = true,
                             modifier = Modifier.weight(1f),
-                            onClick = { onSelectModule(e.pageIndex) }
+                            onClick = { onSelectModule(e) }
                         )
                     }
                 }
@@ -1030,7 +1029,7 @@ private fun LaunchHubScreen(
                                     dark = dark,
                                     tall = false,
                                     modifier = Modifier.weight(1f),
-                                    onClick = { onSelectModule(e.pageIndex) }
+                                    onClick = { onSelectModule(e) }
                                 )
                             }
                             if (row.size == 1) Spacer(Modifier.weight(1f))
@@ -1053,16 +1052,16 @@ private fun LaunchHubScreen(
 
 @Composable
 private fun LaunchHubCard(
-    entry: HubEntrySpec,
+    entry: AppModule,
     dark: Boolean,
     tall: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     val cardColor = when {
-        entry.pageIndex == 4 -> MaterialTheme.colorScheme.primaryContainer
+        entry == AppModule.CALENDAR -> MaterialTheme.colorScheme.primaryContainer
         dark -> MaterialTheme.colorScheme.surfaceContainer
-        else -> entry.lightTint
+        else -> Color(entry.lightTint)
     }
     val borderColor = if (dark) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.85f)
     Surface(
@@ -1774,11 +1773,11 @@ private fun SettingsPage(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    NavItems.forEach { (idx, lb) ->
+                    AppModule.ordered.forEach { item ->
                         FilterChip(
-                            selected = launchFixedPage == idx,
-                            onClick = { onLaunchFixedPage(idx) },
-                            label = { Text(lb) },
+                            selected = launchFixedPage == item.id,
+                            onClick = { onLaunchFixedPage(item.id) },
+                            label = { Text(item.title) },
                             colors = chipColors()
                         )
                     }
@@ -2083,6 +2082,9 @@ private fun SettingsPage(
         CalendarWidgetSettingsCard()
 
         Spacer(Modifier.height(12.dp))
+        LanSettings()
+
+        Spacer(Modifier.height(12.dp))
         MemoBackupSettingsCard(onShowMessage = onShowMessage)
 
         Spacer(Modifier.height(12.dp))
@@ -2090,7 +2092,7 @@ private fun SettingsPage(
 
         Spacer(Modifier.height(12.dp))
         Text(
-            text = "长按桌面空白处 → 小组件 → Violet Toolbox。壁纸 01–02，待办 03–04，日历 05–11。",
+            text = "长按桌面空白处 → 小组件 → Violet Toolbox。壁纸 01–02，待办 03–04，日历 05–08。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2099,7 +2101,7 @@ private fun SettingsPage(
 }
 
 @Composable
-private fun SectionCard(title: String, content: @Composable () -> Unit) {
+internal fun SectionCard(title: String, content: @Composable () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(22.dp),
@@ -2120,6 +2122,29 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun CalendarCaptionColors(label: String, initial: String, save: (String) -> Unit) {
+    var selected by remember(initial) { mutableStateOf(initial) }
+    Text(label, style = MaterialTheme.typography.bodyMedium)
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        val theme = Accent("", "主题", MaterialTheme.colorScheme.primary)
+        (listOf(theme) + ACCENTS).forEach { choice ->
+            Column(
+                Modifier.width(44.dp).clickable {
+                    selected = choice.key
+                    save(choice.key)
+                }.padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(Modifier.size(28.dp).background(choice.seed, CircleShape), contentAlignment = Alignment.Center) {
+                    if (selected == choice.key) Text("✓", color = if (choice.seed.green > 0.6f) Color.Black else Color.White)
+                }
+                Text(choice.name, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+@Composable
 private fun CalendarWidgetSettingsCard() {
     val ctx = LocalContext.current.applicationContext
     val prefs = remember(ctx) { CalendarPrefs(ctx) }
@@ -2127,7 +2152,7 @@ private fun CalendarWidgetSettingsCard() {
     var tapAction by remember(prefs) { mutableStateOf(prefs.widgetTapAction) }
     SectionCard("日历小组件") {
         Text(
-            "统一设置桌面日历小组件的背景，包含倒计时。",
+            "所有日历组件共用背景。磨砂底色和浓度与待办小组件同步。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -2150,6 +2175,12 @@ private fun CalendarWidgetSettingsCard() {
                 )
             }
         }
+        HorizontalDivider()
+        Text("月历 A / B · 日期下方文字", style = MaterialTheme.typography.titleSmall)
+        CalendarCaptionColors(CalendarKind.SPECIAL_EVENT.label, prefs.specialEventColor) { prefs.specialEventColor = it }
+        CalendarCaptionColors(CalendarKind.SPECIAL_DATE.label, prefs.specialDateColor) { prefs.specialDateColor = it }
+        Text("日期、农历和休班角标跟随主题。", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         HorizontalDivider()
         Text("点击日期时", style = MaterialTheme.typography.bodyMedium)
         Row(

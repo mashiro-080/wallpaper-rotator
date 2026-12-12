@@ -2,7 +2,6 @@ package com.pad8.wallpaper
 
 import android.content.Context
 import android.net.Uri
-import android.util.AtomicFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -66,38 +65,20 @@ class MemoRepo private constructor(private val ctx: Context) {
     private var memosCache: List<MemoNote>? = null
     private var catsCache: List<MemoCategory>? = null
 
+    @Synchronized
+    internal fun invalidateLan() {
+        todosCache = null
+        memosCache = null
+        catsCache = null
+        _revision.value++
+    }
+
     fun imageFile(fileName: String): File = File(imgDir, fileName)
 
     private fun hasImage(fileName: String): Boolean =
         isMemoImageName(fileName) && imageFile(fileName).let { it.isFile && it.length() > 0L }
 
-    private fun readJson(f: File): String? = try {
-        val af = AtomicFile(f)
-        if (!f.exists() && !File(f.path + ".bak").exists()) null
-        else String(af.readFully(), Charsets.UTF_8)
-    } catch (t: Throwable) {
-        null
-    }
-
-    private fun backupCorruptFile(f: File) {
-        try {
-            if (f.exists() && f.length() > 0L) {
-                val bak = File(f.parentFile, "${f.nameWithoutExtension}.corrupt.${System.currentTimeMillis()}.json")
-                f.copyTo(bak, overwrite = true)
-                AppLog.d(ctx, "memo", "检测到损坏文件 ${f.name}，已隔离备份至 ${bak.name}")
-            }
-        } catch (t: Throwable) {
-            // 忽略
-        }
-    }
-
-    private fun writeJson(f: File, text: String): Boolean = try {
-        writeAtomicJson(f, text)
-        true
-    } catch (t: Throwable) {
-        AppLog.d(ctx, "memo", "写入 ${f.name} 失败", t)
-        false
-    }
+    private val storage = CachedJsonFiles(ctx, "memo")
 
     // ---------- 待办 ----------
 
@@ -113,7 +94,7 @@ class MemoRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadTodos(): List<TodoItem> {
         todosCache?.let { return it }
-        val text = readJson(todosFile) ?: return emptyList<TodoItem>().also { todosCache = it }
+        val text = storage.read(todosFile) ?: return emptyList<TodoItem>().also { todosCache = it }
         val loaded = try {
             val arr = JSONArray(text)
             val out = ArrayList<TodoItem>(arr.length())
@@ -134,8 +115,8 @@ class MemoRepo private constructor(private val ctx: Context) {
                 )
             }
             sortTodos(out)
-        } catch (t: Throwable) {
-            backupCorruptFile(todosFile)
+        } catch (t: Exception) {
+            storage.invalid(todosFile, t)
             emptyList()
         }
         todosCache = loaded
@@ -160,7 +141,7 @@ class MemoRepo private constructor(private val ctx: Context) {
                     .put("doneAt", t.doneAt)
             )
         }
-        if (!writeJson(todosFile, arr.toString())) return false
+        if (!storage.write(todosFile, arr.toString())) return false
         todosCache = sorted
         _revision.value += 1L
         CalendarWidgets.refreshSoon(ctx)
@@ -246,7 +227,7 @@ class MemoRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadMemos(): List<MemoNote> {
         memosCache?.let { return it }
-        val text = readJson(memosFile) ?: return emptyList<MemoNote>().also { memosCache = it }
+        val text = storage.read(memosFile) ?: return emptyList<MemoNote>().also { memosCache = it }
         val loaded = try {
             val arr = JSONArray(text)
             val out = ArrayList<MemoNote>(arr.length())
@@ -274,8 +255,8 @@ class MemoRepo private constructor(private val ctx: Context) {
                 )
             }
             out.sortedWith(compareByDescending<MemoNote> { it.pinned }.thenByDescending { it.updatedAt })
-        } catch (t: Throwable) {
-            backupCorruptFile(memosFile)
+        } catch (t: Exception) {
+            storage.invalid(memosFile, t)
             emptyList()
         }
         memosCache = loaded
@@ -301,7 +282,7 @@ class MemoRepo private constructor(private val ctx: Context) {
                     .put("updatedAt", m.updatedAt)
             )
         }
-        if (!writeJson(memosFile, arr.toString())) return false
+        if (!storage.write(memosFile, arr.toString())) return false
         memosCache = sorted
         _revision.value += 1L
         return true
@@ -353,7 +334,7 @@ class MemoRepo private constructor(private val ctx: Context) {
 
     @Synchronized
     fun deleteImageFile(fileName: String) {
-        if (!isMemoImageName(fileName) || loadMemos().any { fileName in it.images }) return
+        if (!isMemoImageName(fileName) || loadMemos().any { fileName in it.images } || !storage.readable(memosFile)) return
         runCatching { imageFile(fileName).delete() }
     }
 
@@ -378,32 +359,30 @@ class MemoRepo private constructor(private val ctx: Context) {
     }
 
     @Synchronized
+    internal fun backupSnapshot(): Triple<List<TodoItem>, List<MemoNote>, List<MemoCategory>> {
+        val result = Triple(loadTodos(), loadMemos(), loadCategories())
+        if (!storage.readable(todosFile, memosFile, catsFile)) throw IOException("记事数据读取失败，请检查运行日志")
+        return result
+    }
+
+    @Synchronized
     internal fun mergeImportedBackup(
         incomingCats: List<MemoCategory>,
         incomingTodos: List<TodoItem>,
         incomingMemos: List<MemoNote>,
         stagedImages: Map<String, File>
     ): Triple<Int, Int, Int> {
-        val curCats = loadCategories()
+        val (curTodos, curMemos, curCats) = backupSnapshot()
         val catIds = curCats.mapTo(HashSet()) { it.id }
         val addedCats = incomingCats.filter { it.id.isNotBlank() && catIds.add(it.id) }
-        if (addedCats.isNotEmpty() && !saveCategories(curCats + addedCats)) {
-            throw IOException("写入记事分类失败")
-        }
-
-        val curTodos = loadTodos()
         val todoIds = curTodos.mapTo(HashSet()) { it.id }
         val addedTodos = incomingTodos.filter { it.id.isNotBlank() && todoIds.add(it.id) }
-        if (addedTodos.isNotEmpty()) {
-            if (!saveTodos(curTodos + addedTodos)) throw IOException("写入待办失败")
-            addedTodos.forEach { if (!it.done && it.dueAt > 0L) TodoReminder.schedule(ctx, it) }
-        }
-
-        val curMemos = loadMemos()
         val memoIds = curMemos.mapTo(HashSet()) { it.id }
         val addedMemos = incomingMemos.filter { it.id.isNotBlank() && memoIds.add(it.id) }
         val notesById = incomingMemos.associateBy { it.id }
         val installed = ArrayList<String>()
+        var catsSaved = false
+        var todosSaved = false
         try {
             // 只有同一修订的备份可以补回已有备忘录缺失的附件。
             val missingById = curMemos.associate { local ->
@@ -429,15 +408,26 @@ class MemoRepo private constructor(private val ctx: Context) {
             val ready = addedMemos.map { memo ->
                 memo.copy(images = memo.images.filter(::hasImage))
             }
+            if (addedCats.isNotEmpty()) {
+                if (!saveCategories(curCats + addedCats)) throw IOException("写入记事分类失败")
+                catsSaved = true
+            }
+            if (addedTodos.isNotEmpty()) {
+                if (!saveTodos(curTodos + addedTodos)) throw IOException("写入待办失败")
+                todosSaved = true
+            }
             if (ready.isNotEmpty() || repaired != curMemos) {
                 if (!saveMemos(repaired + ready)) throw IOException("写入备忘录失败")
             } else if (installed.isNotEmpty()) {
                 _revision.value += 1L
             }
         } catch (failure: Throwable) {
+            if (todosSaved) saveTodos(curTodos)
+            if (catsSaved) saveCategories(curCats)
             installed.forEach(::deleteImageFile)
             throw failure
         }
+        addedTodos.forEach { if (!it.done && it.dueAt > 0L) TodoReminder.schedule(ctx, it) }
         return Triple(addedTodos.size, addedMemos.size, installed.size)
     }
 
@@ -446,7 +436,7 @@ class MemoRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun loadCategories(): List<MemoCategory> {
         catsCache?.let { return it }
-        val text = readJson(catsFile) ?: return emptyList<MemoCategory>().also { catsCache = it }
+        val text = storage.read(catsFile) ?: return emptyList<MemoCategory>().also { catsCache = it }
         val loaded = try {
             val arr = JSONArray(text)
             val out = ArrayList<MemoCategory>(arr.length())
@@ -461,7 +451,8 @@ class MemoRepo private constructor(private val ctx: Context) {
                 )
             }
             out
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
+            storage.invalid(catsFile, t)
             emptyList()
         }
         catsCache = loaded
@@ -474,7 +465,7 @@ class MemoRepo private constructor(private val ctx: Context) {
         items.forEach { c ->
             arr.put(JSONObject().put("id", c.id).put("name", c.name).put("createdAt", c.createdAt))
         }
-        if (!writeJson(catsFile, arr.toString())) return false
+        if (!storage.write(catsFile, arr.toString())) return false
         catsCache = items
         _revision.value += 1L
         return true
@@ -495,21 +486,26 @@ class MemoRepo private constructor(private val ctx: Context) {
     @Synchronized
     fun deleteCategory(id: String): Boolean {
         if (id.isBlank()) return false
-        val cats = loadCategories()
-        val nextCats = cats.filterNot { it.id == id }
         val allTodos = loadTodos()
-        if (allTodos.any { it.categoryId == id }) {
-            if (!saveTodos(allTodos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) return false
-        }
         val allMemos = loadMemos()
-        if (allMemos.any { it.categoryId == id }) {
-            if (!saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) return false
+        val cats = loadCategories()
+        if (!storage.readable(todosFile, memosFile, catsFile)) return false
+        val nextCats = cats.filterNot { it.id == id }
+        val changeTodos = allTodos.any { it.categoryId == id }
+        val changeMemos = allMemos.any { it.categoryId == id }
+        if (changeTodos && !saveTodos(allTodos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) return false
+        if (changeMemos && !saveMemos(allMemos.map { if (it.categoryId == id) it.copy(categoryId = "") else it })) {
+            if (changeTodos) saveTodos(allTodos)
+            return false
         }
-        val wPrefs = TodoWidgetPrefs(ctx)
-        if (wPrefs.categoryId == id) {
-            wPrefs.categoryId = ""
+        if (nextCats.size != cats.size && !saveCategories(nextCats)) {
+            if (changeMemos) saveMemos(allMemos)
+            if (changeTodos) saveTodos(allTodos)
+            return false
         }
-        return nextCats.size == cats.size || saveCategories(nextCats)
+        val prefs = TodoWidgetPrefs(ctx)
+        if (prefs.categoryId == id) prefs.categoryId = ""
+        return true
     }
 
     companion object {
@@ -535,6 +531,8 @@ class TodoWidgetPrefs(ctx: Context) {
     var opacity: Int
         get() = sp.getInt("opacity", 42).coerceIn(0, 85)
         set(v) { sp.edit().putInt("opacity", v.coerceIn(0, 85)).apply() }
+
+    internal val backgroundAlpha: Int get() = opacity * 255 / 100
 
     /** 文字颜色：light=白色字（适合深色/磨砂底）/ dark=深色字（适合浅色壁纸） */
     var textTheme: String
